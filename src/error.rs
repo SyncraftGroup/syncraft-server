@@ -11,6 +11,8 @@ pub enum Error {
     #[error("{0}")]
     TomlSerialize(#[from] toml::ser::Error),
     #[error("{0}")]
+    TomlEdit(#[from] toml_edit::TomlError),
+    #[error("{0}")]
     JsonSerialize(#[from] serde_json::Error),
     #[error("{0}")]
     Zip(#[from] zip::result::ZipError),

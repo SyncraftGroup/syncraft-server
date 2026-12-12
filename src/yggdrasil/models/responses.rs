@@ -71,7 +71,9 @@ impl GameProfile {
             && let Ok(Some((hash, skin_type))) = state.db.get_user_skin_meta(&profile.id).await
         {
             (format!("{}/textures/{}", state.base_url, hash), skin_type)
-        } else if let Some((skin_type, url)) = lookup_external_skin(&profile.name).await {
+        } else if state.config.skin_fallback
+            && let Some((skin_type, url)) = lookup_external_skin(&profile.name).await
+        {
             (url, skin_type)
         } else {
             return Self {

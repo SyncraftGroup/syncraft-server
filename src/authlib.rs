@@ -1,18 +1,81 @@
 use std::fs;
 use std::fs::File;
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 
 use crate::config::Config;
 use crate::error::Error;
 use crate::log_debug;
 use crate::log_info;
+use crate::log_warn;
 use crate::message::{self, MessageKey};
 use crate::paths::SyncraftPaths;
-use console_info::Ui;
+use console_info::{Ui, msgs};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 const AUTH_LIB_JAR: &str = "authlib-injector.jar";
-const DOWNLOAD_URL: &str = "https://bmclapi2.bangbang93.com/mirrors/authlib-injector";
+const VERSION_URLS: &[&str] = &[
+    "https://bmclapi2.bangbang93.com/mirrors/authlib-injector/artifact/latest.json",
+    "https://authlib-injector.yushi.moe/artifact/latest.json",
+];
+
+/// Ensure `authlib-injector.jar` exists in the server root and return its path.
+pub(crate) async fn ensure_jar(paths: &SyncraftPaths) -> Result<PathBuf, Error> {
+    let jar_path = paths.root().join(AUTH_LIB_JAR);
+    if jar_path.exists() && !looks_like_jar(&jar_path) {
+        log_warn!(
+            "{}",
+            msgs! {
+                En: format!(
+                    "'{}' is not a valid jar; downloading authlib-injector again.",
+                    jar_path.display()
+                ),
+                Zh: format!(
+                    "'{}' 不是有效的 jar，正在重新下载 authlib-injector。",
+                    jar_path.display()
+                )
+            }
+        );
+        let _ = fs::remove_file(&jar_path);
+    }
+    if !jar_path.exists() {
+        download_if_missing(&jar_path).await?;
+    }
+    Ok(jar_path)
+}
+
+fn looks_like_jar(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).is_ok() && magic.starts_with(b"PK")
+}
+
+/// The authlib-injector invocation.
+///
+/// The API location is supplied through the agent argument itself.
+pub(crate) fn agent_arg(jar_path: &std::path::Path, base_url: &str) -> String {
+    format!(
+        "-javaagent:{}={}",
+        jar_path.display(),
+        base_url.trim_end_matches('/')
+    )
+}
+
+/// Read `online-mode` from `server.properties`. `None` means the file or key is
+/// missing.
+pub(crate) fn online_mode(paths: &SyncraftPaths) -> Option<bool> {
+    let content = fs::read_to_string(paths.root().join("server.properties")).ok()?;
+    content.lines().find_map(|line| {
+        let trimmed = line.trim();
+        let (key, value) = trimmed.split_once('=')?;
+        key.trim()
+            .eq_ignore_ascii_case("online-mode")
+            .then(|| value.trim().eq_ignore_ascii_case("true"))
+    })
+}
 
 pub enum AuthlibAction {
     Inject,
@@ -38,8 +101,7 @@ async fn cmd_inject(paths: SyncraftPaths) -> Result<(), Error> {
 
     let base_url = config.yggdrasil_base_url();
 
-    let jar_path = paths.root().join(AUTH_LIB_JAR);
-    download_if_missing(&jar_path).await?;
+    let jar_path = ensure_jar(&paths).await?;
 
     modify_or_create_script(&paths, &base_url, &jar_path).await?;
     ensure_online_mode(&paths)?;
@@ -101,21 +163,99 @@ async fn download_if_missing(jar_path: &std::path::Path) -> Result<(), Error> {
     }
 
     Ui::get().ok(&message::translate(&MessageKey::AuthlibDownloading));
-    let response = reqwest::get(DOWNLOAD_URL)
-        .await
-        .map_err(|e| Error::Server(format!("Failed to download authlib-injector: {}", e)))?;
 
-    if !response.status().is_success() {
-        return Err(Error::Server(format!(
-            "Download failed with status: {}",
-            response.status()
-        )));
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(|e| Error::Server(e.to_string()))?;
+
+    let mut version = None;
+    for url in VERSION_URLS {
+        let Ok(response) = client.get(*url).send().await else {
+            continue;
+        };
+        if !response.status().is_success() {
+            continue;
+        }
+        let Ok(info) = response.json::<AuthlibVersion>().await else {
+            continue;
+        };
+        if !info.download_url.is_empty() {
+            version = Some(info);
+            break;
+        }
     }
 
-    let body = response
-        .bytes()
+    let version = version.ok_or_else(|| {
+        Error::Server(
+            msgs! {
+                En: "Failed to fetch the authlib-injector version metadata.",
+                Zh: "获取 authlib-injector 版本信息失败。"
+            }
+            .to_string(),
+        )
+    })?;
+
+    let response = client
+        .get(&version.download_url)
+        .send()
         .await
-        .map_err(|e| Error::Server(format!("Failed to read response body: {}", e)))?;
+        .map_err(|e| {
+            Error::Server(
+                msgs! {
+                    En: format!("Failed to download authlib-injector: {e}"),
+                    Zh: format!("下载 authlib-injector 失败：{e}")
+                }
+                .to_string(),
+            )
+        })?;
+
+    if !response.status().is_success() {
+        return Err(Error::Server(
+            msgs! {
+                En: format!("Download failed with status: {}.", response.status()),
+                Zh: format!("下载失败，HTTP 状态码：{}。", response.status())
+            }
+            .to_string(),
+        ));
+    }
+
+    let body = response.bytes().await.map_err(|e| {
+        Error::Server(
+            msgs! {
+                En: format!("Failed to read response body: {e}"),
+                Zh: format!("读取下载内容失败：{e}")
+            }
+            .to_string(),
+        )
+    })?;
+
+    if !body.starts_with(b"PK") {
+        return Err(Error::Server(
+            msgs! {
+                En: "Downloaded authlib-injector is not a valid jar.",
+                Zh: "下载得到的 authlib-injector 不是有效的 jar。"
+            }
+            .to_string(),
+        ));
+    }
+
+    if let Some(expected) = version
+        .checksums
+        .sha256
+        .filter(|value| !value.trim().is_empty())
+    {
+        let actual = hex::encode(Sha256::digest(&body));
+        if !actual.eq_ignore_ascii_case(expected.trim()) {
+            return Err(Error::Server(
+                msgs! {
+                    En: "Downloaded authlib-injector failed SHA-256 verification.",
+                    Zh: "下载的 authlib-injector 未通过 SHA-256 校验。"
+                }
+                .to_string(),
+            ));
+        }
+    }
 
     fs::write(jar_path, &body)?;
     log_info!("Downloaded authlib-injector.jar");
@@ -124,6 +264,19 @@ async fn download_if_missing(jar_path: &std::path::Path) -> Result<(), Error> {
     }));
 
     Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthlibVersion {
+    download_url: String,
+    #[serde(default)]
+    checksums: AuthlibChecksums,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AuthlibChecksums {
+    #[serde(default)]
+    sha256: Option<String>,
 }
 
 async fn modify_or_create_script(
@@ -190,10 +343,7 @@ fn find_startup_scripts(root: &std::path::Path) -> Vec<PathBuf> {
 
 fn modify_script(script_path: &std::path::Path, base_url: &str) -> Result<bool, Error> {
     let content = fs::read_to_string(script_path)?;
-    let javaagent_arg = format!(
-        "-javaagent:{} -Dauthlibinjector.yggdrasilServer={}",
-        AUTH_LIB_JAR, base_url
-    );
+    let javaagent_arg = format!("-javaagent:{AUTH_LIB_JAR}={base_url}");
 
     if content.contains("-javaagent:authlib-injector") {
         return Ok(false);
@@ -277,12 +427,17 @@ fn create_startup_script(
 
     let input = Ui::get()
         .input(&message::translate(&MessageKey::AuthlibInputCommand))
-        .map_err(|e| Error::Server(format!("Failed to read input: {}", e)))?;
+        .map_err(|e| {
+            Error::Server(
+                msgs! {
+                    En: format!("Failed to read input: {e}"),
+                    Zh: format!("读取输入失败：{e}")
+                }
+                .to_string(),
+            )
+        })?;
 
-    let javaagent_arg = format!(
-        "-javaagent:{} -Dauthlibinjector.yggdrasilServer={}",
-        AUTH_LIB_JAR, base_url
-    );
+    let javaagent_arg = format!("-javaagent:{AUTH_LIB_JAR}={base_url}");
 
     let modified = if input.contains("-javaagent:") {
         input
@@ -371,6 +526,49 @@ fn ensure_online_mode(paths: &SyncraftPaths) -> Result<(), Error> {
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_argument_uses_the_modern_form() {
+        assert_eq!(
+            agent_arg(
+                PathBuf::from("/mc/authlib-injector.jar").as_path(),
+                "https://mc.example.com/yggdrasil/"
+            ),
+            "-javaagent:/mc/authlib-injector.jar=https://mc.example.com/yggdrasil"
+        );
+    }
+
+    #[test]
+    fn detects_invalid_and_valid_jar_magic() {
+        let root = std::env::temp_dir().join("syncraft_authlib_jar_test");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("authlib-injector.jar");
+        fs::write(&path, b"<html>not a jar</html>").unwrap();
+        assert!(!looks_like_jar(&path));
+        fs::write(&path, b"PK\x03\x04rest").unwrap();
+        assert!(looks_like_jar(&path));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn online_mode_reads_server_properties() {
+        let root = std::env::temp_dir().join("syncraft_authlib_online_mode_test");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let paths = SyncraftPaths::new(root.clone());
+        assert_eq!(online_mode(&paths), None);
+        fs::write(root.join("server.properties"), "online-mode=false\n").unwrap();
+        assert_eq!(online_mode(&paths), Some(false));
+        fs::write(root.join("server.properties"), "online-mode=true\n").unwrap();
+        assert_eq!(online_mode(&paths), Some(true));
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
 fn remove_javaagent(content: &str) -> String {
     content
         .lines()
@@ -378,10 +576,7 @@ fn remove_javaagent(content: &str) -> String {
             if line.contains("-javaagent:authlib-injector") {
                 let parts: Vec<&str> = line
                     .split(' ')
-                    .filter(|part| {
-                        !part.contains("-javaagent:authlib-injector")
-                            && !part.starts_with("-Dauthlibinjector.yggdrasilServer=")
-                    })
+                    .filter(|part| !part.contains("-javaagent:authlib-injector"))
                     .collect();
                 parts.join(" ")
             } else {

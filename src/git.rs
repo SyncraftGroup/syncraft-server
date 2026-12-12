@@ -6,13 +6,12 @@ use std::process::{Command, ExitStatus};
 
 use console_info::Ui;
 use git2::{Delta, Oid, Repository, Sort};
-use mod_type::SideStatus;
 use syncraft_protocol::UpdateInfo;
+use toml_edit::{Array, DocumentMut, Item, Table, Value};
 
 use crate::daemon::ipc::{IpcRequest, IpcResponse, is_daemon_alive, send_request};
-use crate::daemon::sync::{
-    ModFileType, hash_file_blocking, load_mod_cache, mod_jars, save_mod_cache,
-};
+use crate::filter::FileFilters;
+use crate::mod_sync::{self, AnalysisCache, JarCandidate};
 use crate::{
     config::Config,
     error::Error,
@@ -56,7 +55,7 @@ pub fn run(paths: SyncraftPaths, action: Option<GitAction>) -> Result<(), Error>
         GitAction::Publish => {
             let global = GlobalPaths::discover();
             let registry = crate::daemon::registry::Registry::load(&global)?;
-            if registry.find(&paths.root().display().to_string()).is_none() {
+            if registry.find_path(&paths.root()).is_none() {
                 Ui::get().error(&translate(&MessageKey::ServerNotRegistered));
                 return Ok(());
             }
@@ -72,6 +71,15 @@ pub fn run(paths: SyncraftPaths, action: Option<GitAction>) -> Result<(), Error>
             } else {
                 Ui::get().error(&translate(&MessageKey::Uninitialized));
                 return Ok(());
+            };
+
+            // Resolve ambiguous mod-type decisions before checking for changes:
+            // uncertain mods are withheld from the manifest, so the review
+            // itself may be the only pending change.
+            let config = if review_low_confidence_mods(&config, &paths)? {
+                Config::load(&paths).unwrap_or(config)
+            } else {
+                config
             };
             generate_gitignore(&paths, &config)?;
             let changes = repository.status()?;
@@ -118,73 +126,294 @@ pub fn run(paths: SyncraftPaths, action: Option<GitAction>) -> Result<(), Error>
 
             let oid = repository.commit(msg_str)?;
 
-            // Apply the mod filter: analyse jars whose *content* is not in the
-            // cache yet. This has to happen before the daemon rebuilds its
-            // manifest, and only once: the manifest update is the last step.
-            let mut mod_cache = load_mod_cache(&paths);
-            let mut to_calculate = Vec::new();
-            let mut current_hashes = HashSet::new();
-            for jar in mod_jars(&config, &paths) {
-                let hash = match hash_file_blocking(&jar) {
-                    Ok(hash) => hash.to_hex().to_string(),
-                    Err(e) => {
-                        log_warn!("Could not hash {}: {e}", jar.display());
-                        continue;
-                    }
-                };
-                current_hashes.insert(hash.clone());
-                match mod_cache.get(&hash) {
-                    Some(ModFileType::Unknown) | None => to_calculate.push((jar, hash)),
-                    _ => {}
-                }
-            }
-
-            if !to_calculate.is_empty() {
-                if to_calculate.len() > 2 {
-                    ui.step(&translate(&MessageKey::ModFilterMayTakeAWhile));
-                }
-                for (jar, hash) in to_calculate {
-                    let relative = jar.strip_prefix(paths.root()).unwrap_or(&jar).to_path_buf();
-
-                    match mod_type::analyze_mod_jar(&jar) {
-                        Ok(info) => {
-                            let mod_type = match info.client {
-                                SideStatus::Required => ModFileType::Sync,
-                                SideStatus::Optional => ModFileType::Sync,
-                                SideStatus::Unsupported => ModFileType::Ignore,
-                            };
-                            ui.ok(&translate(&MessageKey::GotModType(&relative, &mod_type)));
-                            mod_cache.insert(hash, mod_type);
-                        }
-                        Err(e) => {
-                            log_warn!("Mod lookup failed for {}: {e}", jar.display());
-                            let option_ignore = translate(&MessageKey::SelectOptionIgnore);
-                            let option_sync = translate(&MessageKey::SelectOptionSync);
-
-                            let selected = ui.select(
-                                &translate(&MessageKey::SelectModType(&relative)),
-                                vec![&option_ignore, &option_sync],
-                            )?;
-
-                            let mod_type = if selected == &option_ignore {
-                                ModFileType::Ignore
-                            } else {
-                                ModFileType::Sync
-                            };
-                            ui.ok(&translate(&MessageKey::GotModType(&relative, &mod_type)));
-                            mod_cache.insert(hash, mod_type);
-                        }
-                    }
-                }
-            }
-
-            // Drop decisions for jars that are no longer installed.
-            mod_cache.retain(|hash, _| current_hashes.contains(hash));
-            save_mod_cache(&paths, &mod_cache)?;
-
             publish_request(oid, &paths, &global)?;
         }
     }
+    Ok(())
+}
+
+/// Ask the operator about mods whose mod-type result is not trustworthy.
+///
+/// Only `sync[].dir_filters.mod_filter = true` entries participate, and files
+/// with an explicit `ignore`/`preserve` rule are left alone. When the chosen
+/// action differs from the base mod-type recommendation, the corresponding
+/// rule is written back to `syncraft.toml`.
+fn review_low_confidence_mods(config: &Config, paths: &SyncraftPaths) -> Result<bool, Error> {
+    if !config
+        .sync
+        .iter()
+        .any(|object| object.dir_filters.mod_filter)
+    {
+        return Ok(false);
+    }
+
+    let (candidates, hashes) = collect_mod_candidates(config, paths)?;
+    if candidates.is_empty() {
+        return Ok(false);
+    }
+
+    let mut cache = AnalysisCache::load(paths);
+    let outcomes = mod_sync::decide_jars(&mut cache, &candidates)?;
+
+    let reviewable = candidates
+        .iter()
+        .zip(&outcomes)
+        .filter(|(candidate, outcome)| candidate.auto && outcome.review.is_some())
+        .count();
+    if reviewable > 2 {
+        Ui::get().step(&translate(&MessageKey::ModFilterMayTakeAWhile));
+    }
+
+    let mut final_sync: Vec<bool> = outcomes.iter().map(|outcome| outcome.sync).collect();
+    let mut overrides = Vec::new();
+    for (index, (candidate, outcome)) in candidates.iter().zip(&outcomes).enumerate() {
+        if !candidate.auto {
+            continue;
+        }
+        let Some(reason) = outcome.review else {
+            continue;
+        };
+
+        let info = outcome.info.as_ref();
+        let display = candidate
+            .path
+            .strip_prefix(paths.root())
+            .unwrap_or(&candidate.path);
+        Ui::get().warn(&translate(&MessageKey::ReviewMod {
+            path: display.display().to_string(),
+            modid: info
+                .and_then(|info| info.modid.clone())
+                .unwrap_or_else(|| "-".to_string()),
+            confidence: info
+                .map(|info| mod_sync::confidence_label(info.client_env.confidence))
+                .unwrap_or("unknown"),
+            recommendation: mod_sync::recommendation_label(outcome.recommendation),
+            reason: reason.label(),
+        }));
+
+        let sync_label = translate(&MessageKey::SelectOptionSync);
+        let ignore_label = translate(&MessageKey::SelectOptionIgnore);
+        let selected = Ui::get().select(
+            &translate(&MessageKey::SelectModSync {
+                path: display.display().to_string(),
+            }),
+            vec![sync_label.clone(), ignore_label.clone()],
+        )?;
+        let wants_sync = selected == sync_label;
+        final_sync[index] = wants_sync;
+        // Reviewed decisions are always made explicit: the daemon withholds
+        // uncertain mods until a preserve/ignore rule resolves them.
+        overrides.push(FilterOverride {
+            sync_index: candidate.sync_index,
+            relative: filter_path_string(&candidate.relative),
+            sync_to_client: wants_sync,
+        });
+    }
+
+    cache.retain(&hashes);
+    cache.save(paths)?;
+
+    let changed = !overrides.is_empty();
+    if changed {
+        write_filter_overrides(paths, &overrides)?;
+
+        let config_display = paths.config_path().display().to_string();
+        for update in &overrides {
+            let source = config
+                .sync
+                .get(update.sync_index)
+                .map(|object| object.source.display().to_string())
+                .unwrap_or_default();
+            Ui::get().info(&translate(&MessageKey::FilterOverrideWritten {
+                config: config_display.clone(),
+                sync: update.sync_index + 1,
+                source,
+                field: if update.sync_to_client {
+                    "preserve"
+                } else {
+                    "ignore"
+                },
+                entry: update.relative.clone(),
+            }));
+        }
+    }
+
+    let mut sync_mods = Vec::new();
+    let mut skip_mods = Vec::new();
+    let mut seen_paths = HashSet::new();
+    for (index, candidate) in candidates.iter().enumerate() {
+        let path = candidate
+            .path
+            .strip_prefix(paths.root())
+            .unwrap_or(&candidate.path)
+            .display()
+            .to_string();
+        if !seen_paths.insert(path.clone()) {
+            continue;
+        }
+        let modid = outcomes[index]
+            .info
+            .as_ref()
+            .and_then(|info| info.modid.clone())
+            .unwrap_or_else(|| "-".to_string());
+        let entry = (modid, path);
+        if final_sync[index] {
+            sync_mods.push(entry);
+        } else {
+            skip_mods.push(entry);
+        }
+    }
+    sync_mods.sort();
+    skip_mods.sort();
+    if !sync_mods.is_empty() || !skip_mods.is_empty() {
+        Ui::get().echo(&translate(&MessageKey::ModFilterSummary {
+            sync: sync_mods,
+            skip: skip_mods,
+        }));
+    }
+
+    Ok(changed)
+}
+
+fn collect_mod_candidates(
+    config: &Config,
+    paths: &SyncraftPaths,
+) -> Result<(Vec<JarCandidate>, HashSet<String>), Error> {
+    let mut candidates = Vec::new();
+    let mut hashes = HashSet::new();
+
+    for (sync_index, object) in config.sync.iter().enumerate() {
+        let source = paths.resolve(&object.source);
+        if source.is_file() {
+            if !is_jar_path(&source) {
+                continue;
+            }
+            let hash = mod_sync::hash_file(&source)?;
+            hashes.insert(hash.clone());
+            candidates.push(JarCandidate {
+                sync_index,
+                relative: source.file_name().map(PathBuf::from).unwrap_or_default(),
+                path: source,
+                hash,
+                auto: false,
+                explicit_preserve: false,
+                explicit_ignore: false,
+            });
+        } else if source.is_dir() {
+            let filters = FileFilters::new(&object.dir_filters);
+            let mut jars = Vec::new();
+            collect_jars(&source, &source, &mut jars)?;
+            for (path, relative) in jars {
+                let preserve = filters.preserve(&relative);
+                let ignore = filters.ignore(&relative);
+                let hash = mod_sync::hash_file(&path)?;
+                hashes.insert(hash.clone());
+                candidates.push(JarCandidate {
+                    sync_index,
+                    relative,
+                    path,
+                    hash,
+                    auto: object.dir_filters.mod_filter && !preserve && !ignore,
+                    explicit_preserve: preserve,
+                    explicit_ignore: ignore,
+                });
+            }
+        }
+    }
+
+    Ok((candidates, hashes))
+}
+
+struct FilterOverride {
+    sync_index: usize,
+    /// Path relative to the sync source directory, with `/` separators.
+    relative: String,
+    /// `true` writes `preserve`, `false` writes `ignore`.
+    sync_to_client: bool,
+}
+
+fn collect_jars(
+    root: &Path,
+    directory: &Path,
+    output: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<(), Error> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            collect_jars(root, &path, output)?;
+        } else if is_jar_path(&path) {
+            let relative = path
+                .strip_prefix(root)
+                .map_err(|error| Error::Server(error.to_string()))?
+                .to_path_buf();
+            output.push((path, relative));
+        }
+    }
+    Ok(())
+}
+
+fn is_jar_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("jar"))
+}
+
+fn filter_path_string(path: &Path) -> String {
+    let value = path.to_string_lossy().replace('\\', "/");
+    value.strip_prefix("./").unwrap_or(&value).to_string()
+}
+
+fn write_filter_overrides(
+    paths: &SyncraftPaths,
+    overrides: &[FilterOverride],
+) -> Result<(), Error> {
+    let config_path = paths.config_path();
+    let text = fs::read_to_string(&config_path)?;
+    let mut document: DocumentMut = text.parse()?;
+
+    {
+        let sync = document
+            .get_mut("sync")
+            .and_then(Item::as_array_of_tables_mut)
+            .ok_or_else(|| Error::Server("config has no [[sync]] array".to_string()))?;
+
+        for update in overrides {
+            let table = sync.get_mut(update.sync_index).ok_or_else(|| {
+                Error::Server(format!("config has no sync[{}]", update.sync_index))
+            })?;
+            let filters_item = table
+                .entry("dir_filters")
+                .or_insert(Item::Table(Table::new()));
+            let filters = filters_item
+                .as_table_like_mut()
+                .ok_or_else(|| Error::Server("sync.dir_filters is not a TOML table".to_string()))?;
+
+            let field = if update.sync_to_client {
+                "preserve"
+            } else {
+                "ignore"
+            };
+            let array_item = filters
+                .entry(field)
+                .or_insert(Item::Value(Value::Array(Array::new())));
+            let array = array_item.as_array_mut().ok_or_else(|| {
+                Error::Server(format!("sync.dir_filters.{field} is not a TOML array"))
+            })?;
+            if !array
+                .iter()
+                .any(|value| value.as_str() == Some(update.relative.as_str()))
+            {
+                array.push(update.relative.clone());
+            }
+        }
+    }
+
+    fs::write(config_path, document.to_string())?;
     Ok(())
 }
 
@@ -194,12 +423,12 @@ fn publish_request(oid: Oid, paths: &SyncraftPaths, global: &GlobalPaths) -> Res
         .build()
         .map_err(|e| Error::Daemon(format!("Failed to create runtime: {}", e)))?;
 
-    let server = paths.root().display().to_string();
+    let id = Config::load(paths)
+        .map(|config| config.info.id)
+        .unwrap_or_else(|| paths.root().display().to_string());
     match rt.block_on(send_request(
         &global.socket_path(),
-        &IpcRequest::Update {
-            server: server.clone(),
-        },
+        &IpcRequest::Update { id: id.clone() },
     )) {
         Ok(IpcResponse::Ok) => {
             let hash = oid.to_string();
@@ -492,6 +721,82 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let repo = GitRepository::init(&root).unwrap();
         (root, repo)
+    }
+
+    #[test]
+    fn filter_overrides_are_written_back_without_dropping_comments() {
+        let root = std::env::temp_dir().join("syncraft_test_filter_override");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let paths = SyncraftPaths::new(root.clone());
+        paths.create_dirs().unwrap();
+
+        let original = r#"# keep this comment
+[info]
+name = "Test"
+id = "test"
+vanilla_version = "1.21.1"
+loader = "Vanilla"
+
+[network]
+host = "127.0.0.1"
+port = 3000
+
+# first sync
+[[sync]]
+source = "mods/"
+target = "mods/"
+mode = "minimal"
+
+[sync.dir_filters]
+# existing rule
+ignore = ["old.jar"]
+
+# second sync
+[[sync]]
+source = "extra/"
+target = "extra/"
+mode = "minimal"
+
+[yggdrasil]
+base_url = "http://localhost/yggdrasil"
+skin_domains = []
+identity_falsification = false
+"#;
+        std::fs::write(paths.config_path(), original).unwrap();
+
+        write_filter_overrides(
+            &paths,
+            &[
+                FilterOverride {
+                    sync_index: 0,
+                    relative: "server-only/keep.jar".into(),
+                    sync_to_client: true,
+                },
+                FilterOverride {
+                    sync_index: 1,
+                    relative: "drop.jar".into(),
+                    sync_to_client: false,
+                },
+            ],
+        )
+        .unwrap();
+
+        let text = std::fs::read_to_string(paths.config_path()).unwrap();
+        assert!(text.contains("# keep this comment"));
+        assert!(text.contains("# first sync"));
+        assert!(text.contains("[sync.dir_filters]"));
+
+        let config: Config = toml::from_str(&text).unwrap();
+        assert!(text.contains("# existing rule"));
+        assert_eq!(config.sync[0].dir_filters.ignore, vec!["old.jar"]);
+        assert_eq!(
+            config.sync[0].dir_filters.preserve,
+            vec!["server-only/keep.jar"]
+        );
+        assert_eq!(config.sync[1].dir_filters.ignore, vec!["drop.jar"]);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

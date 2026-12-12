@@ -6,14 +6,14 @@
 //! To add a message: add a variant to [`MessageKey`], then add both `En` and
 //! `Zh` arms in [`translate`].
 
-use std::{path::PathBuf, process::ExitStatus};
+use std::process::ExitStatus;
 
-use console_info::msgs;
+use console_info::{Localized, msgs};
 use owo_colors::OwoColorize;
 
 use syncraft_protocol::{Loader, VersionInfo};
 
-use crate::{daemon::sync::ModFileType, git::Change};
+use crate::git::Change;
 
 /// Every user-facing message is identified by a variant of this enum.
 ///
@@ -68,28 +68,32 @@ pub enum MessageKey<'a> {
         pid_file: String,
     },
     DaemonNotRunningPublish,
+    ManifestRebuilt {
+        id: String,
+    },
     ServerNotRegistered,
     ServerAdded {
+        id: String,
         name: String,
         path: String,
     },
     ServerRemoved {
-        name: String,
+        id: String,
     },
     ServerNotFound {
-        key: String,
+        id: String,
     },
     ServerListEmpty,
     ServerNotInitialized {
         path: String,
     },
-    ServerNameEmpty,
+    ServerIdEmpty,
     ServerAlreadyRegistered {
         path: String,
-        name: String,
+        id: String,
     },
-    ServerNameTaken {
-        name: String,
+    ServerIdTaken {
+        id: String,
         path: String,
     },
     ServerInvalidPath {
@@ -99,9 +103,14 @@ pub enum MessageKey<'a> {
     ServerRegistryError {
         reason: String,
     },
+    ServerColumnId,
     ServerColumnName,
     ServerColumnPath,
     ServerColumnAddress,
+    ServerColumnProcess,
+    JavaColumnVersion,
+    JavaColumnPath,
+    JavaListEmpty,
     DaemonNotInstalled,
     DaemonInstallUnsupported,
 
@@ -118,7 +127,6 @@ pub enum MessageKey<'a> {
     AccountRemoved {
         character_name: String,
     },
-    AccountYggdrasilNotConfigured,
     AccountCharExists {
         character_name: String,
     },
@@ -162,10 +170,29 @@ pub enum MessageKey<'a> {
 
     // Mod Filter
     ModFilterMayTakeAWhile,
-    GotModType(&'a PathBuf, &'a ModFileType),
-    SelectModType(&'a PathBuf),
-    SelectOptionIgnore,
+    ReviewMod {
+        path: String,
+        modid: String,
+        confidence: &'static str,
+        recommendation: &'static str,
+        reason: &'static str,
+    },
+    SelectModSync {
+        path: String,
+    },
     SelectOptionSync,
+    SelectOptionIgnore,
+    FilterOverrideWritten {
+        config: String,
+        sync: usize,
+        source: String,
+        field: &'static str,
+        entry: String,
+    },
+    ModFilterSummary {
+        sync: Vec<(String, String)>,
+        skip: Vec<(String, String)>,
+    },
 
     // Generic
     Done,
@@ -175,7 +202,7 @@ pub enum MessageKey<'a> {
     Text(String),
 }
 
-pub fn translate(key: &MessageKey) -> String {
+pub fn translate(key: &MessageKey) -> Localized {
     match key {
         // Init
         MessageKey::Initializing => msgs! {
@@ -195,7 +222,7 @@ pub fn translate(key: &MessageKey) -> String {
                 En: "Run the Minecraft server at least once, then run 'syncraft init' inside the server directory.",
                 Zh: "请确保 Minecraft 服务器运行过至少一次，然后在服务器目录内执行 'syncraft init'。"
             };
-            format_reason_hint(&reason, &hint)
+            format_reason_hint(&reason, &hint).into()
         }
         MessageKey::AlreadyInitialized => {
             let reason = msgs! {
@@ -206,7 +233,7 @@ pub fn translate(key: &MessageKey) -> String {
                 En: "Use --force to discard the old workspace and re-initialize.",
                 Zh: "使用 --force 丢弃旧数据并重新初始化。"
             };
-            format_reason_hint(&reason, &hint)
+            format_reason_hint(&reason, &hint).into()
         }
         MessageKey::InputServerName => msgs! {
             En: "Server name (e.g. MyServer):",
@@ -216,7 +243,7 @@ pub fn translate(key: &MessageKey) -> String {
             En: "Minecraft version (e.g. 1.20.1):",
             Zh: "Minecraft 版本（例如 1.20.1）："
         },
-        MessageKey::VersionInfoDisplay(info) => format_version_info(info),
+        MessageKey::VersionInfoDisplay(info) => format_version_info(info).into(),
         MessageKey::VersionInfoConfirm => msgs! {
             En: "Confirm version info (y/n)?",
             Zh: "确认版本信息正确 (y/n)？"
@@ -276,7 +303,7 @@ pub fn translate(key: &MessageKey) -> String {
                     Change::Ignored => (),
                 }
             }
-            lines.join("\n")
+            lines.join("\n").into()
         }
         MessageKey::FailedToLaunchEditor(editor) => {
             let reason = msgs! {
@@ -287,10 +314,10 @@ pub fn translate(key: &MessageKey) -> String {
                 En: "Set the SYNCRAFT_EDITOR environment variable to a valid executable.",
                 Zh: "请在环境变量 SYNCRAFT_EDITOR 中配置可用的编辑器。"
             };
-            format_reason_hint(&reason, &hint)
+            format_reason_hint(&reason, &hint).into()
         }
         MessageKey::EditorExitedUnexpectedly(editor, status) => {
-            format!("Editor '{}' exited with status {}.", editor, status)
+            format!("Editor '{}' exited with status {}.", editor, status).into()
         }
         MessageKey::PublishAbortedEmptyUpdate => {
             msgs! {
@@ -363,35 +390,39 @@ pub fn translate(key: &MessageKey) -> String {
                 format!("{}: {}", label_mgr.italic(), manager.bold()),
             ]
             .join("\n")
+            .into()
         }
         MessageKey::DaemonIpcError { reason } => {
-            format!("Failed to contact daemon: {}", reason)
+            format!("Failed to contact daemon: {}", reason).into()
         }
-        MessageKey::DaemonStalePid { pid, pid_file } => {
-            format!(
-                "A stale PID file exists (PID {}).\nRemove with: rm {}",
-                pid, pid_file
-            )
-        }
+        MessageKey::DaemonStalePid { pid, pid_file } => format!(
+            "A stale PID file exists (PID {}).\nRemove with: rm {}",
+            pid, pid_file
+        )
+        .into(),
         MessageKey::DaemonNotRunningPublish => msgs! {
             En: "Syncraft daemon is not running.\nStart it first with 'syncraft daemon start', then try again.",
             Zh: "Syncraft 守护进程未运行。\n请先执行 'syncraft daemon start' 启动守护进程，然后重试。"
+        },
+        MessageKey::ManifestRebuilt { id } => msgs! {
+            En: format!("Regenerated manifest for server '{}'.", id),
+            Zh: format!("已重新生成服务器 '{}' 的 manifest。", id)
         },
         MessageKey::ServerNotRegistered => msgs! {
             En: "This server is not registered with the daemon.\nRun 'syncraft server add .' first.",
             Zh: "此服务器尚未注册到守护进程。\n请先执行 'syncraft server add .'。"
         },
-        MessageKey::ServerAdded { name, path } => msgs! {
-            En: format!("Registered '{}' ({}).", name, path),
-            Zh: format!("已注册 '{}'（{}）。", name, path)
+        MessageKey::ServerAdded { id, name, path } => msgs! {
+            En: format!("Registered server id '{}' ({}) at {}.", id, name, path),
+            Zh: format!("已注册服务器 id '{}'（{}），路径：{}。", id, name, path)
         },
-        MessageKey::ServerRemoved { name } => msgs! {
-            En: format!("Removed '{}'.", name),
-            Zh: format!("已移除 '{}'。", name)
+        MessageKey::ServerRemoved { id } => msgs! {
+            En: format!("Removed server id '{}'.", id),
+            Zh: format!("已移除服务器 id '{}'。", id)
         },
-        MessageKey::ServerNotFound { key } => msgs! {
-            En: format!("Server '{}' is not registered.", key),
-            Zh: format!("服务器 '{}' 未注册。", key)
+        MessageKey::ServerNotFound { id } => msgs! {
+            En: format!("Server id '{}' is not registered.", id),
+            Zh: format!("服务器 id '{}' 未注册。", id)
         },
         MessageKey::ServerListEmpty => msgs! {
             En: "No servers registered. Use `syncraft server add <path>`.",
@@ -401,17 +432,17 @@ pub fn translate(key: &MessageKey) -> String {
             En: format!("`{path}` is not a syncraft server. Run `syncraft init` there first."),
             Zh: format!("`{path}` 不是 syncraft 服务器目录。请先在其中执行 `syncraft init`。")
         },
-        MessageKey::ServerNameEmpty => msgs! {
-            En: "Server name must not be empty.",
-            Zh: "服务器名称不能为空。"
+        MessageKey::ServerIdEmpty => msgs! {
+            En: "Server id must not be empty.",
+            Zh: "服务器 id 不能为空。"
         },
-        MessageKey::ServerAlreadyRegistered { path, name } => msgs! {
-            En: format!("`{path}` is already registered as '{name}'."),
-            Zh: format!("`{path}` 已注册为 '{name}'。")
+        MessageKey::ServerAlreadyRegistered { path, id } => msgs! {
+            En: format!("`{path}` is already registered with id '{id}'."),
+            Zh: format!("`{path}` 已注册为 id '{id}'。")
         },
-        MessageKey::ServerNameTaken { name, path } => msgs! {
-            En: format!("Server name '{name}' is already used by `{path}`."),
-            Zh: format!("服务器名称 '{name}' 已被 `{path}` 使用。")
+        MessageKey::ServerIdTaken { id, path } => msgs! {
+            En: format!("Server id '{id}' is already used by `{path}`."),
+            Zh: format!("服务器 id '{id}' 已被 `{path}` 使用。")
         },
         MessageKey::ServerInvalidPath { path, reason } => msgs! {
             En: format!("Cannot use `{path}`: {reason}"),
@@ -421,9 +452,17 @@ pub fn translate(key: &MessageKey) -> String {
             En: format!("Failed to update the server registry: {reason}"),
             Zh: format!("更新服务器注册表失败：{reason}")
         },
+        MessageKey::ServerColumnId => msgs! { En: "ID", Zh: "ID" },
         MessageKey::ServerColumnName => msgs! { En: "NAME", Zh: "名称" },
         MessageKey::ServerColumnPath => msgs! { En: "PATH", Zh: "路径" },
         MessageKey::ServerColumnAddress => msgs! { En: "ADDRESS", Zh: "地址" },
+        MessageKey::ServerColumnProcess => msgs! { En: "PROCESS", Zh: "进程" },
+        MessageKey::JavaColumnVersion => msgs! { En: "VERSION", Zh: "版本" },
+        MessageKey::JavaColumnPath => msgs! { En: "PATH", Zh: "路径" },
+        MessageKey::JavaListEmpty => msgs! {
+            En: "No Java installations found.",
+            Zh: "未找到可用的 Java。"
+        },
         MessageKey::DaemonNotInstalled => {
             let reason = msgs! {
                 En: "Syncraft daemon is not installed.",
@@ -433,7 +472,7 @@ pub fn translate(key: &MessageKey) -> String {
                 En: "Run 'syncraft daemon install' first to set up the daemon as a systemd service.",
                 Zh: "请先执行 'syncraft daemon install' 将守护进程安装为 systemd 服务。"
             };
-            format_reason_hint(&reason, &hint)
+            format_reason_hint(&reason, &hint).into()
         }
         MessageKey::DaemonInstallUnsupported => msgs! {
             En: "Service installation requires systemd (Linux).\nUse 'daemon start' for fallback daemon mode or 'daemon foreground' for foreground.",
@@ -473,17 +512,6 @@ pub fn translate(key: &MessageKey) -> String {
             En: format!("Account '{}' removed.", character_name),
             Zh: format!("账号 '{}' 已删除。", character_name)
         },
-        MessageKey::AccountYggdrasilNotConfigured => {
-            let reason = msgs! {
-                En: "yggdrasil.base_url is not configured in syncraft.toml.",
-                Zh: "syncraft.toml 中未配置 yggdrasil.base_url。"
-            };
-            let hint = msgs! {
-                En: "Add a [yggdrasil] section with base_url in your config file.",
-                Zh: "请在配置文件中添加 [yggdrasil] 节并设置 base_url。"
-            };
-            format_reason_hint(&reason, &hint)
-        }
         MessageKey::AccountCharExists { character_name } => msgs! {
             En: format!("Character '{}' already exists.", character_name),
             Zh: format!("角色 '{}' 已存在。", character_name)
@@ -539,7 +567,7 @@ pub fn translate(key: &MessageKey) -> String {
                 En: "Make sure the command contains 'java' at the beginning.",
                 Zh: "请确保命令以 'java' 开头。"
             };
-            format_reason_hint(&reason, &hint)
+            format_reason_hint(&reason, &hint).into()
         }
         MessageKey::AuthlibDone => msgs! {
             En: "Authlib-injector setup complete.",
@@ -571,42 +599,161 @@ pub fn translate(key: &MessageKey) -> String {
             En: "There are some mods to recognize, this may take a while...",
             Zh: "有一些需要辨别类型的 mod，这可能会花费一些时间..."
         },
-        MessageKey::GotModType(path, mod_type) => {
-            let type_str = match mod_type {
-                ModFileType::Ignore => msgs! {
-                    En: "Ignored",
-                    Zh: "忽略"
+        MessageKey::ReviewMod {
+            path,
+            modid,
+            confidence,
+            recommendation,
+            reason,
+        } => {
+            let confidence = match *confidence {
+                "high" => msgs! {
+                    En: "high",
+                    Zh: "高"
                 },
-                ModFileType::Sync => msgs! {
-                    En: "Sync",
-                    Zh: "同步"
+                "medium" => msgs! {
+                    En: "medium",
+                    Zh: "中"
                 },
-                ModFileType::Unknown => "???".to_string(),
+                "low" => msgs! {
+                    En: "low",
+                    Zh: "低"
+                },
+                _ => msgs! {
+                    En: "unknown",
+                    Zh: "未知"
+                },
             };
-            format!("{} : {}", path.to_string_lossy(), type_str)
+            let recommendation = match *recommendation {
+                "sync" => msgs! {
+                    En: "sync to clients",
+                    Zh: "同步到客户端"
+                },
+                "ignore" => msgs! {
+                    En: "do not sync",
+                    Zh: "不同步"
+                },
+                _ => msgs! {
+                    En: "unknown; make a decision",
+                    Zh: "无法判断，请手动选择"
+                },
+            };
+            let reason = match *reason {
+                "low_confidence" => msgs! {
+                    En: "low analysis confidence",
+                    Zh: "分析置信度低"
+                },
+                "unknown_install" => msgs! {
+                    En: "client install recommendation is unknown",
+                    Zh: "客户端安装建议未知"
+                },
+                "unknown_axes" => msgs! {
+                    En: "one or more client axes are unknown",
+                    Zh: "客户端分析轴存在未知值"
+                },
+                "contradiction" => msgs! {
+                    En: "analysis result is contradictory",
+                    Zh: "分析结果存在矛盾"
+                },
+                "no_entrypoint" => msgs! {
+                    En: "no clear client entrypoint",
+                    Zh: "未找到明确的客户端入口"
+                },
+                "coremod" => msgs! {
+                    En: "coremod without a normal entrypoint",
+                    Zh: "coremod 没有常规入口"
+                },
+                "ambiguous_pack" => msgs! {
+                    En: "pack layout could not be determined",
+                    Zh: "无法确定资源包/数据包布局"
+                },
+                "unresolved_library" => msgs! {
+                    En: "library has no mod id to resolve dependencies",
+                    Zh: "库没有 mod id，无法解析依赖"
+                },
+                "analysis_failed" => msgs! {
+                    En: "analysis failed",
+                    Zh: "分析失败"
+                },
+                _ => msgs! {
+                    En: "needs review",
+                    Zh: "需要确认"
+                },
+            };
+            msgs! {
+                En: format!(
+                    "Mod '{}' (id: {}) needs review: {}. Confidence: {}. mod-type suggests: {}.",
+                    path, modid, reason, confidence, recommendation
+                ),
+                Zh: format!(
+                    "模组 '{}'（id: {}）需要确认：{}。置信度：{}。mod-type 建议：{}。",
+                    path, modid, reason, confidence, recommendation
+                )
+            }
         }
-        MessageKey::SelectModType(path) => msgs! {
-            En: format!("Please select for the mod below manually: \n{}", path.to_string_lossy().yellow().italic()),
-            Zh: format!("请手动为以下模组选择：\n{}", path.to_string_lossy().yellow().italic())
-        },
-        MessageKey::SelectOptionIgnore => msgs! {
-            En: "Ignore (This mod is server-only)",
-            Zh: "忽略 （该模组仅在服务端运行）"
+        MessageKey::SelectModSync { path } => msgs! {
+            En: format!("Sync '{}' to clients?", path),
+            Zh: format!("是否将 '{}' 同步到客户端？", path)
         },
         MessageKey::SelectOptionSync => msgs! {
-            En: "Sync (This mod should be sent to clients)",
-            Zh: "同步 （该模组应该被同步到客户端）"
+            En: "Sync to clients",
+            Zh: "同步到客户端"
         },
+        MessageKey::SelectOptionIgnore => msgs! {
+            En: "Do not sync",
+            Zh: "不同步"
+        },
+        MessageKey::FilterOverrideWritten {
+            config,
+            sync,
+            source,
+            field,
+            entry,
+        } => msgs! {
+            En: format!(
+                "Updated {}: sync #{} (source = {}) -> [sync.dir_filters].{} now contains \"{}\".\nEdit or remove that entry to undo.",
+                config, sync, source, field, entry
+            ),
+            Zh: format!(
+                "已修改 {}：第 {} 条 sync（source = {}）的 [sync.dir_filters].{} 中新增了 \"{}\"。\n如需撤回，请编辑或删除该条目。",
+                config, sync, source, field, entry
+            )
+        },
+
+        MessageKey::ModFilterSummary { sync, skip } => {
+            use std::fmt::Write as _;
+
+            let mut en = String::new();
+            let mut zh = String::new();
+            if !sync.is_empty() {
+                writeln!(en, "(Mod filter) mods decided to sync:").unwrap();
+                writeln!(zh, "（模组过滤器）决定{}的模组：", "同步".green()).unwrap();
+                for (modid, path) in sync {
+                    writeln!(en, "  {} ({})", modid.as_str().green(), path).unwrap();
+                    writeln!(zh, "  {} ({})", modid.as_str().green(), path).unwrap();
+                }
+            }
+            if !skip.is_empty() {
+                writeln!(en, "(Mod filter) mods decided not to sync:").unwrap();
+                writeln!(zh, "（模组过滤器）决定{}的模组：", "不同步".red()).unwrap();
+                for (modid, path) in skip {
+                    writeln!(en, "  {} ({})", modid.as_str().red(), path).unwrap();
+                    writeln!(zh, "  {} ({})", modid.as_str().red(), path).unwrap();
+                }
+            }
+            msgs! {
+                En: en.trim_end().to_string(),
+                Zh: zh.trim_end().to_string()
+            }
+        }
 
         // Generic
         MessageKey::Done => msgs! {
             En: "Done.",
             Zh: "完成。"
         },
-        MessageKey::Failed { reason } => {
-            format!("Failed: {}", reason)
-        }
-        MessageKey::Text(text) => text.to_string(),
+        MessageKey::Failed { reason } => format!("Failed: {}", reason).into(),
+        MessageKey::Text(text) => text.to_string().into(),
     }
 }
 
@@ -653,15 +800,9 @@ fn format_version_info(info: &VersionInfo) -> String {
             En: "Vanilla (No ModLoader)",
             Zh: "Vanilla (无 ModLoader)"
         },
-        Loader::Fabric { loader_version } => {
-            format!("Fabric {}", loader_version)
-        }
-        Loader::Forge { loader_version } => {
-            format!("Forge {}", loader_version)
-        }
-        Loader::NeoForge { loader_version } => {
-            format!("NeoForge {}", loader_version)
-        }
+        Loader::Fabric { loader_version } => format!("Fabric {}", loader_version).into(),
+        Loader::Forge { loader_version } => format!("Forge {}", loader_version).into(),
+        Loader::NeoForge { loader_version } => format!("NeoForge {}", loader_version).into(),
     };
 
     [

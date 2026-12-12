@@ -153,6 +153,17 @@ impl SyncraftPaths {
         self.data().join("hash_cache.json")
     }
 
+    /// Login names and source addresses observed by the optional Minecraft
+    /// gateway. Append-only JSONL, one record per login attempt.
+    pub fn player_sessions(&self) -> PathBuf {
+        self.data().join("player_sessions.jsonl")
+    }
+
+    /// `.mcfunction` and `.py` command scripts.
+    pub fn scripts_dir(&self) -> PathBuf {
+        self.workspace().join("scripts")
+    }
+
     pub fn manifests_dir(&self) -> PathBuf {
         self.data().join("manifests")
     }

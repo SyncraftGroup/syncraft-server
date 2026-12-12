@@ -87,7 +87,11 @@ pub fn run(paths: SyncraftPaths, force: bool) -> Result<(), Error> {
         .map_err(|e| Error::Daemon(format!("Failed to create runtime: {}", e)))?;
     // Build the router only to initialise the database and signing key here;
     // the daemon builds its own instance when it starts listening.
-    drop(rt.block_on(yggdrasil::init(&paths, &config.yggdrasil))?);
+    drop(rt.block_on(yggdrasil::init(
+        &paths,
+        &config.yggdrasil,
+        &config.yggdrasil_base_url(),
+    ))?);
 
     git::run(paths, Some(git::GitAction::Init))?;
 
@@ -98,8 +102,7 @@ pub fn run(paths: SyncraftPaths, force: bool) -> Result<(), Error> {
 }
 
 fn write_config(paths: &SyncraftPaths, config: &Config) -> Result<(), Error> {
-    let content = toml::to_string_pretty(config)?;
-    std::fs::write(paths.config_path(), content)?;
+    std::fs::write(paths.config_path(), config.example_toml())?;
     Ok(())
 }
 

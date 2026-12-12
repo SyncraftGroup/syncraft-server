@@ -14,8 +14,8 @@ use crate::paths::{GlobalPaths, SyncraftPaths};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerEntry {
-    /// Stable tenant name. Usually `info.id` from the server's config.
-    pub name: String,
+    /// Stable management id (`[info].id` from the server's config).
+    pub id: String,
     /// Absolute path to the Minecraft server directory.
     pub path: PathBuf,
 }
@@ -31,12 +31,12 @@ pub enum RegistryError {
     TomlSer(#[from] toml::ser::Error),
     #[error("not initialized: {0}")]
     NotInitialized(PathBuf),
-    #[error("server name must not be empty")]
-    EmptyName,
-    #[error("{path} is already registered as '{name}'")]
-    DuplicatePath { path: PathBuf, name: String },
-    #[error("server name '{name}' is already used by {path}")]
-    DuplicateName { name: String, path: PathBuf },
+    #[error("server id must not be empty")]
+    EmptyId,
+    #[error("{path} is already registered with id '{id}'")]
+    DuplicatePath { path: PathBuf, id: String },
+    #[error("server id '{id}' is already used by {path}")]
+    DuplicateId { id: String, path: PathBuf },
     #[error("invalid path {path}: {reason}")]
     InvalidPath { path: PathBuf, reason: String },
 }
@@ -70,60 +70,58 @@ impl Registry {
         Ok(())
     }
 
-    /// Register `path`. `name` defaults to the server's `info.id`.
-    pub fn add(&mut self, path: &Path, name: Option<String>) -> Result<ServerEntry, RegistryError> {
+    /// Register `path`. The management id is always the server's `info.id`.
+    pub fn add(&mut self, path: &Path) -> Result<ServerEntry, RegistryError> {
         let root = canonical_dir(path)?;
         let paths = SyncraftPaths::new(root.clone());
         let config =
             Config::load(&paths).ok_or_else(|| RegistryError::NotInitialized(root.clone()))?;
 
-        let name = name
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| config.info.id.trim().to_string());
-        if name.is_empty() {
-            return Err(RegistryError::EmptyName);
+        let id = config.info.id.trim().to_string();
+        if id.is_empty() {
+            return Err(RegistryError::EmptyId);
         }
 
         if let Some(existing) = self.servers.iter().find(|entry| entry.path == root) {
             return Err(RegistryError::DuplicatePath {
                 path: root,
-                name: existing.name.clone(),
+                id: existing.id.clone(),
             });
         }
-        if let Some(existing) = self.servers.iter().find(|entry| entry.name == name) {
-            return Err(RegistryError::DuplicateName {
-                name,
+        if let Some(existing) = self.servers.iter().find(|entry| entry.id == id) {
+            return Err(RegistryError::DuplicateId {
+                id,
                 path: existing.path.clone(),
             });
         }
 
-        let entry = ServerEntry { name, path: root };
+        let entry = ServerEntry { id, path: root };
         self.servers.push(entry.clone());
         Ok(entry)
     }
 
-    /// Remove by name or path.
-    pub fn remove(&mut self, key: &str) -> Option<ServerEntry> {
-        let index = self.servers.iter().position(|entry| entry.matches(key))?;
+    /// Remove by id.
+    pub fn remove(&mut self, id: &str) -> Option<ServerEntry> {
+        let index = self.servers.iter().position(|entry| entry.id == id)?;
         Some(self.servers.remove(index))
     }
 
-    /// Find by name or path.
-    #[allow(dead_code)]
-    pub fn find(&self, key: &str) -> Option<&ServerEntry> {
-        self.servers.iter().find(|entry| entry.matches(key))
+    /// Find by id.
+    pub fn find(&self, id: &str) -> Option<&ServerEntry> {
+        self.servers.iter().find(|entry| entry.id == id)
+    }
+
+    /// Find by canonical server directory. Used only when the CLI is run from
+    /// inside a server directory; explicit management keys are always ids.
+    pub fn find_path(&self, path: &Path) -> Option<&ServerEntry> {
+        let candidate = path.canonicalize().ok()?;
+        self.servers.iter().find(|entry| entry.path == candidate)
     }
 }
 
 impl ServerEntry {
-    pub(crate) fn matches(&self, key: &str) -> bool {
-        if self.name == key || self.path.as_os_str() == key {
-            return true;
-        }
-        canonical_dir(Path::new(key))
-            .map(|candidate| candidate == self.path)
-            .unwrap_or(false)
+    pub(crate) fn matches(&self, id: &str) -> bool {
+        self.id == id
     }
 }
 
@@ -148,7 +146,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn add_rejects_duplicate_path_and_name() {
+    fn add_rejects_duplicate_path_and_id() {
         let root = std::env::temp_dir().join("syncraft_test_registry");
         let _ = std::fs::remove_dir_all(&root);
         let server = root.join("mc");
@@ -162,12 +160,28 @@ mod tests {
         .unwrap();
 
         let mut registry = Registry::default();
-        let entry = registry.add(&server, None).unwrap();
-        assert_eq!(entry.name, "test");
-        assert!(registry.add(&server, None).is_err());
-        assert!(registry.add(&server, Some("test".into())).is_err());
+        let entry = registry.add(&server).unwrap();
+        assert_eq!(entry.id, "test");
+        assert!(registry.add(&server).is_err());
         assert!(registry.remove("test").is_some());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn registry_uses_id_not_name() {
+        let registry = Registry {
+            servers: vec![ServerEntry {
+                id: "alpha".into(),
+                path: PathBuf::from("/srv/alpha"),
+            }],
+        };
+        let text = toml::to_string(&registry).unwrap();
+        assert!(text.contains("id = \"alpha\""));
+        assert!(!text.contains("name ="));
+
+        let parsed: Registry = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.servers[0].id, "alpha");
+        assert_eq!(parsed.servers[0].path, PathBuf::from("/srv/alpha"));
     }
 }

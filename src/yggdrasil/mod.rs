@@ -37,23 +37,30 @@ pub struct YggdrasilConfig {
     pub server_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub email: Option<Mailer>,
+    /// Optional override for the Yggdrasil public URL. When empty, the URL is
+    /// derived from `[network].public_url`.
+    #[serde(default)]
     pub base_url: String,
     pub skin_domains: Vec<String>,
     pub identity_falsification: bool,
+    /// Fetch a fallback skin when the configured skin cannot be resolved.
+    #[serde(default = "default_true")]
+    pub skin_fallback: bool,
 }
 
-/// Placeholder written by `syncraft init`; replaced once the operator configures
-/// a real public URL. Until then the network bind address is used instead.
-pub const DEFAULT_BASE_URL: &str = "http://example.com/yggdrasil";
+fn default_true() -> bool {
+    true
+}
 
 impl Default for YggdrasilConfig {
     fn default() -> Self {
         Self {
             server_name: None,
             email: None,
-            base_url: DEFAULT_BASE_URL.into(),
+            base_url: String::new(),
             skin_domains: vec!["example.com".into(), "littleskin.cn".into()],
             identity_falsification: false,
+            skin_fallback: true,
         }
     }
 }
@@ -76,7 +83,11 @@ pub struct YggdrasilState {
 
 /// Initialise the Yggdrasil subsystem: open the database, load or generate the RSA
 /// key-pair, and build the Axum router.
-pub async fn init(paths: &SyncraftPaths, config: &YggdrasilConfig) -> Result<Router, Error> {
+pub async fn init(
+    paths: &SyncraftPaths,
+    config: &YggdrasilConfig,
+    base_url: &str,
+) -> Result<Router, Error> {
     log_info!("Initialising Yggdrasil auth subsystem");
     paths.create_dirs()?;
     let db = DBManager::init(paths).await?;
@@ -87,7 +98,7 @@ pub async fn init(paths: &SyncraftPaths, config: &YggdrasilConfig) -> Result<Rou
         .to_public_key()
         .to_public_key_pem(rsa::pkcs8::LineEnding::LF)?;
 
-    let base_url = config.base_url.trim_end_matches("/").to_owned();
+    let base_url = base_url.trim_end_matches('/').to_owned();
     log_info!("Yggdrasil base URL: {base_url}");
 
     let state = YggdrasilState {

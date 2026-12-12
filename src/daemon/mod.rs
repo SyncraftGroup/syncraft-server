@@ -1,6 +1,8 @@
+pub(crate) mod gateway;
 pub(crate) mod http;
 pub(crate) mod ipc;
 mod manager;
+pub(crate) mod process;
 pub mod registry;
 pub(crate) mod signing;
 pub(crate) mod store;
@@ -8,6 +10,7 @@ pub mod sync;
 
 use std::collections::HashMap;
 use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -24,7 +27,7 @@ use crate::config::Config;
 use crate::error::Error;
 use crate::message::{MessageKey, translate};
 use crate::paths::{GlobalPaths, SyncraftPaths};
-use console_info::Ui;
+use console_info::{Ui, msgs};
 use syncraft_protocol::{MANIFEST_SCHEMA, Manifest};
 use tokio::sync::{Mutex, Notify, RwLock};
 
@@ -32,6 +35,7 @@ use tokio::sync::{Mutex, Notify, RwLock};
 pub enum DaemonAction {
     Start,
     Stop,
+    Restart,
     Status,
     /// Run the daemon in the foreground (systemd ExecStart / debugging).
     Foreground,
@@ -39,6 +43,10 @@ pub enum DaemonAction {
     Uninstall,
     /// Tail daemon logs.
     Logs,
+    /// Regenerate one server's manifest.
+    Rebuild {
+        id: String,
+    },
 }
 
 /// Shutdown signal shared by every server task.
@@ -64,6 +72,10 @@ impl Shutdown {
         self.notify.notify_waiters();
     }
 
+    pub(crate) fn is_signalled(&self) -> bool {
+        self.signalled.load(Ordering::SeqCst)
+    }
+
     pub(crate) async fn wait(&self) {
         loop {
             if self.signalled.load(Ordering::SeqCst) {
@@ -83,11 +95,17 @@ impl Shutdown {
 pub fn handle_command(global: &GlobalPaths, action: &DaemonAction) -> Result<(), Error> {
     // `stop` / `status` talk to the daemon over IPC first, so a foreground or
     // fallback daemon is found even on machines where systemd is available.
+    if matches!(action, DaemonAction::Restart) {
+        return restart_daemon(global);
+    }
     if matches!(action, DaemonAction::Stop) && ipc_stop(global)? {
         return Ok(());
     }
     if matches!(action, DaemonAction::Status) && ipc_status(global)? {
         return Ok(());
+    }
+    if let DaemonAction::Rebuild { id } = action {
+        return ipc_rebuild(global, id);
     }
     if matches!(action, DaemonAction::Start)
         && ipc::is_daemon_alive(&global.socket_path(), &global.pid_file())
@@ -110,14 +128,36 @@ pub fn handle_command(global: &GlobalPaths, action: &DaemonAction) -> Result<(),
             match action {
                 DaemonAction::Start => mgr.start(global),
                 DaemonAction::Stop => mgr.stop(global),
+                DaemonAction::Restart => unreachable!(),
                 DaemonAction::Status => mgr.status(global),
                 DaemonAction::Install => mgr.install(global),
                 DaemonAction::Uninstall => mgr.uninstall(global),
                 DaemonAction::Logs => mgr.logs(global),
                 DaemonAction::Foreground => unreachable!(),
+                DaemonAction::Rebuild { .. } => unreachable!(),
             }
         }
     }
+}
+
+fn restart_daemon(global: &GlobalPaths) -> Result<(), Error> {
+    let manager = manager::detect();
+    if ipc::is_daemon_alive(&global.socket_path(), &global.pid_file()) {
+        if !ipc_stop(global)? {
+            let _ = manager.stop(global);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while ipc::is_daemon_alive(&global.socket_path(), &global.pid_file())
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // systemd may still be transitioning the unit out of `active` even
+        // after the IPC socket is gone. Give it one scheduling tick before
+        // asking it to start again.
+        std::thread::sleep(Duration::from_millis(1000));
+    }
+    manager.start(global)
 }
 
 /// Try to stop a running daemon via IPC. `Ok(true)` means it was handled.
@@ -140,6 +180,42 @@ fn ipc_stop(global: &GlobalPaths) -> Result<bool, Error> {
             Ok(true)
         }
         _ => Ok(false),
+    }
+}
+
+/// Ask the daemon to rebuild one server's manifest from the current disk state.
+fn ipc_rebuild(global: &GlobalPaths, id: &str) -> Result<(), Error> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| Error::Daemon(format!("Failed to create runtime: {}", e)))?;
+
+    match rt.block_on(ipc::send_request(
+        &global.socket_path(),
+        &ipc::IpcRequest::Update { id: id.to_string() },
+    )) {
+        Ok(ipc::IpcResponse::Ok) => {
+            Ui::get().ok(&translate(&MessageKey::ManifestRebuilt {
+                id: id.to_string(),
+            }));
+            Ok(())
+        }
+        Ok(ipc::IpcResponse::Error { message }) => {
+            Ui::get().error(&translate(&MessageKey::Failed { reason: message }));
+            Ok(())
+        }
+        Ok(_) => {
+            Ui::get().error(&translate(&MessageKey::Failed {
+                reason: "unexpected daemon response".to_string(),
+            }));
+            Ok(())
+        }
+        Err(error) => {
+            Ui::get().error(&translate(&MessageKey::DaemonIpcError {
+                reason: error.to_string(),
+            }));
+            Ok(())
+        }
     }
 }
 
@@ -218,6 +294,7 @@ pub(crate) struct Daemon {
 pub(crate) struct Instance {
     pub(crate) entry: ServerEntry,
     pub(crate) server: Arc<SyncraftServer>,
+    pub(crate) process: Arc<process::ProcessSupervisor>,
     pub(crate) address: String,
 }
 
@@ -260,14 +337,17 @@ impl Daemon {
 
         // Stop every tenant. Each instance has its own shutdown token so it can
         // also be unregistered individually by a reload.
-        let servers: Vec<Arc<SyncraftServer>> = self
+        let instances: Vec<(Arc<SyncraftServer>, Arc<process::ProcessSupervisor>)> = self
             .instances
             .lock()
             .await
             .values()
-            .map(|instance| Arc::clone(&instance.server))
+            .map(|instance| (Arc::clone(&instance.server), Arc::clone(&instance.process)))
             .collect();
-        for server in servers {
+        for (_, process) in &instances {
+            let _ = process.stop(false).await;
+        }
+        for (server, _) in instances {
             server.shutdown.trigger();
         }
 
@@ -281,7 +361,7 @@ impl Daemon {
     /// whose registry entry disappeared.
     async fn apply_registry(&self, registry: &Registry, remove_missing: bool) {
         for entry in &registry.servers {
-            if self.instances.lock().await.contains_key(&entry.name) {
+            if self.instances.lock().await.contains_key(&entry.id) {
                 continue;
             }
             self.spawn_instance(entry.clone()).await;
@@ -291,21 +371,22 @@ impl Daemon {
             let registered: Vec<&str> = registry
                 .servers
                 .iter()
-                .map(|entry| entry.name.as_str())
+                .map(|entry| entry.id.as_str())
                 .collect();
             let stale: Vec<String> = self
                 .instances
                 .lock()
                 .await
                 .keys()
-                .filter(|name| !registered.contains(&name.as_str()))
+                .filter(|id| !registered.contains(&id.as_str()))
                 .cloned()
                 .collect();
 
-            for name in stale {
-                if let Some(instance) = self.instances.lock().await.remove(&name) {
+            for id in stale {
+                if let Some(instance) = self.instances.lock().await.remove(&id) {
+                    let _ = instance.process.stop(false).await;
                     instance.server.shutdown.trigger();
-                    log_info!("[{name}] unregistered");
+                    log_info!("[{id}] unregistered");
                 }
             }
         }
@@ -318,7 +399,7 @@ impl Daemon {
             None => {
                 log_error!(
                     "[{}] cannot load {}",
-                    entry.name,
+                    entry.id,
                     paths.config_path().display()
                 );
                 return;
@@ -326,31 +407,69 @@ impl Daemon {
         };
 
         let address = format!("{}:{}", config.network.host.trim(), config.network.port);
+        let process_config = config.process.clone().unwrap_or_default();
+        let autostart = process_config.autostart;
+        let authlib_base_url = config.yggdrasil_base_url();
+        let process = process::ProcessSupervisor::new(
+            paths.clone(),
+            process_config,
+            entry.id.clone(),
+            authlib_base_url,
+            self.global.socket_path(),
+            Arc::clone(&self.shutdown),
+        );
         crate::init::check_server_version(&config, &paths);
         match SyncraftServer::new(&paths, config).await {
             Ok(server) => {
                 let server = Arc::new(server);
-                server.spawn_config_watcher();
+                server.spawn_config_watcher(entry.id.clone(), Arc::clone(&process));
 
                 let task = Arc::clone(&server);
-                let name = entry.name.clone();
+                let id = entry.id.clone();
                 tokio::spawn(async move {
                     if let Err(e) = task.run_http().await {
-                        log_error!("[{name}] HTTP server stopped: {e}");
+                        log_error!("[{id}] HTTP server stopped: {e}");
                     }
                 });
 
-                log_info!("[{}] serving on {address}", entry.name);
+                log_info!("[{}] serving on {address}", entry.id);
                 self.instances.lock().await.insert(
-                    entry.name.clone(),
+                    entry.id.clone(),
                     Instance {
                         entry,
                         server,
+                        process: Arc::clone(&process),
                         address,
                     },
                 );
+
+                if autostart {
+                    let id = self
+                        .instances
+                        .lock()
+                        .await
+                        .values()
+                        .find(|instance| Arc::ptr_eq(&instance.process, &process))
+                        .map(|instance| instance.entry.id.clone())
+                        .unwrap_or_default();
+                    tokio::spawn(async move {
+                        if let Err(error) = process.start(false).await {
+                            log_error!(
+                                "{}",
+                                msgs! {
+                                    En: format!(
+                                        "[{id}] process autostart failed: {error}"
+                                    ),
+                                    Zh: format!(
+                                        "[{id}] 进程自动启动失败：{error}"
+                                    )
+                                }
+                            );
+                        }
+                    });
+                }
             }
-            Err(e) => log_error!("[{}] failed to start: {e}", entry.name),
+            Err(e) => log_error!("[{}] failed to start: {e}", entry.id),
         }
     }
 
@@ -371,25 +490,126 @@ impl Daemon {
                 .map(|instance| Arc::clone(&instance.server))
         };
         let Some(server) = server else {
-            return Err(Error::Daemon(format!("unknown server: {key}")));
+            return Err(Error::Daemon(
+                msgs! {
+                    En: format!("Unknown server id: {key}."),
+                    Zh: format!("未知服务器 id：{key}。")
+                }
+                .to_string(),
+            ));
         };
         server.update().await
     }
 
     pub(crate) async fn status_entries(&self) -> Vec<ipc::ServerStatus> {
-        let mut entries: Vec<ipc::ServerStatus> = self
+        let instances: Vec<_> = self
             .instances
             .lock()
             .await
             .values()
-            .map(|instance| ipc::ServerStatus {
-                name: instance.entry.name.clone(),
-                path: instance.entry.path.display().to_string(),
-                address: instance.address.clone(),
+            .map(|instance| {
+                (
+                    instance.server.clone(),
+                    instance.entry.id.clone(),
+                    instance.entry.path.display().to_string(),
+                    instance.address.clone(),
+                    Arc::clone(&instance.process),
+                )
             })
             .collect();
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let mut entries = Vec::with_capacity(instances.len());
+        for (server, id, path, address, process) in instances {
+            let name = server.config.read().await.info.name.clone();
+            entries.push(ipc::ServerStatus {
+                id,
+                name,
+                path,
+                address,
+                process: Some(process.status().await),
+            });
+        }
+        entries.sort_by(|a, b| a.id.cmp(&b.id));
         entries
+    }
+
+    pub(crate) async fn process_for(&self, key: &str) -> Option<Arc<process::ProcessSupervisor>> {
+        self.instances
+            .lock()
+            .await
+            .values()
+            .find(|instance| instance.entry.matches(key))
+            .map(|instance| Arc::clone(&instance.process))
+    }
+
+    async fn process_for_required(
+        &self,
+        key: &str,
+    ) -> Result<Arc<process::ProcessSupervisor>, Error> {
+        self.process_for(key).await.ok_or_else(|| {
+            Error::Daemon(
+                msgs! {
+                    En: format!("Unknown server id: {key}."),
+                    Zh: format!("未知服务器 id：{key}。")
+                }
+                .to_string(),
+            )
+        })
+    }
+
+    pub(crate) async fn start_process(
+        &self,
+        key: &str,
+        no_authlib: bool,
+    ) -> Result<process::ProcessStatus, Error> {
+        let process = self.process_for_required(key).await?;
+        process.start(no_authlib).await.map_err(Error::Daemon)
+    }
+
+    pub(crate) async fn stop_process(
+        &self,
+        key: &str,
+        force: bool,
+    ) -> Result<process::ProcessStatus, Error> {
+        let process = self.process_for_required(key).await?;
+        process.stop(force).await.map_err(Error::Daemon)
+    }
+
+    pub(crate) async fn restart_process(
+        &self,
+        key: &str,
+        no_authlib: bool,
+    ) -> Result<process::ProcessStatus, Error> {
+        let process = self.process_for_required(key).await?;
+        process.restart(no_authlib).await.map_err(Error::Daemon)
+    }
+
+    pub(crate) async fn send_to_process(
+        &self,
+        key: &str,
+        line: String,
+        wait_for: Option<String>,
+        timeout_secs: u64,
+    ) -> Result<Vec<process::LogLine>, Error> {
+        let process = self.process_for_required(key).await?;
+        process
+            .send_and_wait(line, wait_for, timeout_secs)
+            .await
+            .map_err(Error::Daemon)
+    }
+
+    pub(crate) async fn process_logs(
+        &self,
+        key: &str,
+        lines: usize,
+    ) -> Result<Vec<process::LogLine>, Error> {
+        let process = self.process_for_required(key).await?;
+        Ok(process.tail(lines).await)
+    }
+
+    pub(crate) async fn run_process_script(&self, key: &str, name: &str) -> Result<(), Error> {
+        let process = self.process_for_required(key).await?;
+        process.run_named_script(name).await.map_err(Error::Daemon)
     }
 }
 
@@ -501,29 +721,14 @@ impl SyncraftServer {
         })
     }
 
-    /// Recompute the manifest from disk (used after `git publish`).
-    pub(crate) async fn rebuild_manifest(&self) -> Result<(), Error> {
-        let config = self.config.read().await.clone();
-        let built = build_manifest(
-            &config,
-            &self.paths,
-            &self.repository,
-            &self.hash_cache,
-            &self.store,
-        )
-        .await?;
-
-        *self.hash_mapping.lock().await = built.sources;
-        *self.manifest.write().await = built.manifest;
-        Ok(())
-    }
-
     /// Rebuild the manifest from the current on-disk state.
     ///
     /// `git publish` commits before calling this, so deriving the changed files
-    /// from `git status()` would always yield an empty list.
+    /// from `git status()` would always yield an empty list. The config file is
+    /// re-read first so manual `daemon rebuild` and publish both see the
+    /// current sync/filter settings.
     pub(crate) async fn update(self: Arc<Self>) -> Result<(), Error> {
-        self.rebuild_manifest().await?;
+        self.reload_config().await?;
         let manifest = self.manifest.read().await.clone();
         log_info!(
             "[{}] Manifest updated ({} files, version {})",
@@ -553,11 +758,14 @@ impl SyncraftServer {
         *self.hash_mapping.lock().await = built.sources;
         *self.manifest.write().await = built.manifest;
 
-        // Listeners and the yggdrasil state are built once at startup.
+        // Listeners and the yggdrasil state are built once at startup. Process
+        // settings are pushed into the supervisor by the config watcher.
         if old_config.network.host != new_config.network.host
             || old_config.network.port != new_config.network.port
             || old_config.network.tls != new_config.network.tls
             || old_config.network.sign_manifest != new_config.network.sign_manifest
+            || old_config.network.minecraft != new_config.network.minecraft
+            || old_config.network.trusted_proxies != new_config.network.trusted_proxies
             || old_config.yggdrasil != new_config.yggdrasil
         {
             log_warn!(
@@ -570,28 +778,46 @@ impl SyncraftServer {
         Ok(())
     }
 
-    fn spawn_config_watcher(self: &Arc<Self>) {
+    fn spawn_config_watcher(
+        self: &Arc<Self>,
+        instance_id: String,
+        process: Arc<process::ProcessSupervisor>,
+    ) {
         let this = Arc::clone(self);
         let shutdown = self.shutdown.clone();
         let config_path = self.paths.config_path();
 
         tokio::spawn(async move {
-            let mut last_mtime = std::fs::metadata(&config_path)
-                .and_then(|m| m.modified())
-                .ok();
+            let mut last_fingerprint = config_fingerprint(&config_path).await;
 
             loop {
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(5)) => {
-                        let current_mtime = std::fs::metadata(&config_path)
-                            .and_then(|m| m.modified())
-                            .ok();
+                        let current_fingerprint = config_fingerprint(&config_path).await;
+                        if current_fingerprint == last_fingerprint {
+                            continue;
+                        }
+                        last_fingerprint = current_fingerprint;
 
-                        if current_mtime.is_some() && current_mtime != last_mtime {
-                            last_mtime = current_mtime;
-                            log_info!("Config file changed, reloading...");
-                            if let Err(e) = this.reload_config().await {
-                                log_error!("Failed to reload config: {e}");
+                        log_info!(
+                            "[{instance_id}] {} changed, reloading...",
+                            config_path.display()
+                        );
+                        let before = this.config.read().await.clone();
+                        match this.reload_config().await {
+                            Ok(()) => {
+                                let after = this.config.read().await.clone();
+                                if before.process != after.process {
+                                    process
+                                        .update_config(after.process.clone().unwrap_or_default())
+                                        .await;
+                                    log_info!(
+                                        "[{instance_id}] process config synchronized (applies on next start/restart)"
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                log_error!("[{instance_id}] failed to reload config: {error}");
                             }
                         }
                     }
@@ -602,6 +828,11 @@ impl SyncraftServer {
             }
         });
     }
+}
+
+async fn config_fingerprint(path: &Path) -> Option<String> {
+    let bytes = tokio::fs::read(path).await.ok()?;
+    Some(blake3::hash(&bytes).to_hex().to_string())
 }
 
 #[cfg(test)]
@@ -651,11 +882,12 @@ mod tests {
                 source: "mods".into(),
                 target: "mods".into(),
                 mode: SyncMode::Strict,
-                is_mod_dir: false,
+                dir_filters: Default::default(),
                 target_is_dir: None,
             }],
             ..Default::default()
         };
+        std::fs::write(paths.config_path(), toml::to_string(&config).unwrap()).unwrap();
 
         let server = Arc::new(SyncraftServer::new(&paths, config).await.unwrap());
         let first_manifest = server.manifest.read().await.clone();

@@ -173,7 +173,7 @@ mod tests {
         fs::create_dir_all(theme.join("fonts")).unwrap();
         fs::write(
             theme.join(DESCRIPTOR),
-            r##"{"name":"Aurora","colors":{"paper":"#fafafa"}}"##,
+            r##"{"name":"Aurora","colors":{"paper":"#fafafa"},"home":{"script":"home.js","blocks":[]}}"##,
         )
         .unwrap();
         fs::write(theme.join("fonts").join("ui.woff2"), b"font").unwrap();

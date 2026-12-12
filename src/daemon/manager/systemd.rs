@@ -57,7 +57,7 @@ impl ServiceManager for Systemd {
         super::run_cmd("systemctl", &["--user", "enable", SERVICE_NAME]).map_err(Error::Daemon)?;
         super::run_cmd("systemctl", &["--user", "start", SERVICE_NAME]).map_err(Error::Daemon)?;
 
-        let pid = query_pid().unwrap_or(0);
+        let pid = wait_for_pid(std::time::Duration::from_secs(5)).unwrap_or(0);
         log_info!("Systemd service installed and started (PID {pid})");
         ui.ok(&translate(&MessageKey::DaemonStarted { pid }));
         Ok(())
@@ -100,7 +100,7 @@ impl ServiceManager for Systemd {
             }
         }
 
-        match query_pid() {
+        match wait_for_pid(std::time::Duration::from_secs(5)) {
             Some(pid) => ui.ok(&translate(&MessageKey::DaemonStarted { pid })),
             None => ui.warn(&translate(&MessageKey::DaemonNotRunning)),
         }
@@ -221,6 +221,19 @@ fn query_pid() -> Option<u32> {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let pid_str = stdout.strip_prefix("MainPID=")?.trim();
     pid_str.parse::<u32>().ok().filter(|&p| p > 0)
+}
+
+fn wait_for_pid(timeout: std::time::Duration) -> Option<u32> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(pid) = query_pid() {
+            return Some(pid);
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 }
 
 fn user_unit_path() -> Result<PathBuf, Error> {

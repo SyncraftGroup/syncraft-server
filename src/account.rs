@@ -22,18 +22,8 @@ pub enum AccountAction {
 }
 
 pub async fn run(paths: SyncraftPaths, action: AccountAction) -> Result<(), Error> {
-    let config = match Config::load(&paths) {
-        Some(c) => c,
-        None => {
-            Ui::get().error(&message::translate(&MessageKey::Uninitialized));
-            return Ok(());
-        }
-    };
-
-    if config.yggdrasil.base_url.is_empty() {
-        Ui::get().error(&message::translate(
-            &MessageKey::AccountYggdrasilNotConfigured,
-        ));
+    if Config::load(&paths).is_none() {
+        Ui::get().error(&message::translate(&MessageKey::Uninitialized));
         return Ok(());
     }
 
@@ -86,10 +76,10 @@ async fn cmd_list(db: &DBManager) -> Result<(), Error> {
 }
 
 fn column_names() -> Vec<String> {
-    let name = message::translate(&MessageKey::AccountColName);
-    let email = message::translate(&MessageKey::AccountColEmail);
-    let skin = message::translate(&MessageKey::AccountColSkin);
-    let created = message::translate(&MessageKey::AccountColCreated);
+    let name = message::translate(&MessageKey::AccountColName).to_string();
+    let email = message::translate(&MessageKey::AccountColEmail).to_string();
+    let skin = message::translate(&MessageKey::AccountColSkin).to_string();
+    let created = message::translate(&MessageKey::AccountColCreated).to_string();
     vec![name, email, skin, created]
 }
 

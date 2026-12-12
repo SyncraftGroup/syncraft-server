@@ -60,9 +60,14 @@ pub(crate) fn print_status(pid: u32, uptime_secs: u64, servers: &[ServerStatus],
         manager,
     }));
     for server in servers {
+        let process = server
+            .process
+            .as_ref()
+            .map(|process| process.state.label().to_string())
+            .unwrap_or_else(|| "stopped".into());
         Ui::get().echo(&format!(
-            "  {}\t{}\t{}",
-            server.name, server.address, server.path
+            "  {}\t{}\t{}\t{}\t{}",
+            server.id, server.name, server.address, process, server.path
         ));
     }
 }

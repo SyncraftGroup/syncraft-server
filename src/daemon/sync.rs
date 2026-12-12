@@ -1,11 +1,18 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    io::Write,
     path::{Path, PathBuf},
+    sync::Arc,
     time::UNIX_EPOCH,
 };
 
-use crate::{config::Config, error::Error, log_debug, log_info, log_warn, paths::SyncraftPaths};
+use crate::{
+    config::Config,
+    error::Error,
+    filter::FileFilters,
+    log_debug, log_info, log_warn,
+    mod_sync::{self, AnalysisCache, JarCandidate},
+    paths::SyncraftPaths,
+};
 use blake3::Hash;
 use futures::stream::{FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -21,18 +28,26 @@ pub type FileMap = BTreeMap<PathBuf, SyncFile>;
 /// handler tries them in order so one deleted copy does not break the others.
 pub type HashSourceMap = HashMap<Hash, Vec<PathBuf>>;
 
+struct DirFilterContext {
+    filters: Arc<FileFilters>,
+    /// File path relative to the sync source directory.
+    relative: PathBuf,
+}
+
 pub struct FileMeta {
     source: PathBuf,
     target: PathBuf,
     mode: SyncMode,
-    is_mod_dir: bool,
+    /// Filters are only enabled when the sync source is a directory.
+    filter: Option<DirFilterContext>,
 }
 
 pub fn expand_dir(
     source: &Path,
     target: &Path,
     mode: SyncMode,
-    is_mod_dir: bool,
+    filters: Arc<FileFilters>,
+    relative_prefix: &Path,
 ) -> Result<Vec<FileMeta>, Error> {
     let mut files = Vec::new();
 
@@ -46,6 +61,10 @@ pub fn expand_dir(
             log_debug!("Skipping symlink {}", path.display());
             continue;
         }
+        let name = path
+            .file_name()
+            .ok_or_else(|| Error::Server(format!("Path has no file name: {}", path.display())))?;
+        let filter_relative = relative_prefix.join(name);
         if file_type.is_file() {
             let relative = path
                 .strip_prefix(source)
@@ -55,14 +74,23 @@ pub fn expand_dir(
                 source: path,
                 target: target.join(relative),
                 mode,
-                is_mod_dir,
+                filter: Some(DirFilterContext {
+                    filters: filters.clone(),
+                    relative: filter_relative,
+                }),
             });
         } else if file_type.is_dir() {
             let relative = path
                 .strip_prefix(source)
                 .map_err(|e| Error::Server(e.to_string()))?
                 .to_path_buf();
-            files.extend(expand_dir(&path, &target.join(relative), mode, is_mod_dir)?);
+            files.extend(expand_dir(
+                &path,
+                &target.join(relative),
+                mode,
+                filters.clone(),
+                &filter_relative,
+            )?);
         }
     }
     Ok(files)
@@ -157,29 +185,10 @@ impl HashCache {
     }
 }
 
-/// Mod filter result, keyed by the **content hash** of the jar.
-///
-/// Keying by path was wrong: replacing a jar in place (new download, same
-/// file name) kept the old server-only/client-only decision forever.
-pub type ModCache = HashMap<String, ModFileType>;
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub enum ModFileType {
-    Sync,
-    Ignore,
-    Unknown,
-}
-
-pub fn load_mod_cache(paths: &SyncraftPaths) -> ModCache {
-    let content = std::fs::read_to_string(paths.mod_type_cache()).unwrap_or_default();
-    serde_json::from_str(&content).unwrap_or_default()
-}
-
-pub fn save_mod_cache(paths: &SyncraftPaths, cache: &ModCache) -> Result<(), Error> {
-    let content = serde_json::to_string_pretty(cache)?;
-    let mut file = std::fs::File::create(paths.mod_type_cache())?;
-    write!(file, "{}", content)?;
-    Ok(())
+fn is_jar(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("jar"))
 }
 
 struct Prepared {
@@ -199,6 +208,7 @@ pub async fn file_mapping(
     hash_cache: &mut HashCache,
 ) -> Result<(FileMap, HashSourceMap), Error> {
     let mut filelist = Vec::new();
+    let mut any_mod_filter = false;
 
     for object in &config.sync {
         let source = paths.resolve(&object.source);
@@ -218,10 +228,19 @@ pub async fn file_mapping(
                 source: source.clone(),
                 target: target_path,
                 mode: object.mode,
-                is_mod_dir: object.is_mod_dir,
+                // `dir_filters` only apply when the source is a directory.
+                filter: None,
             });
         } else if source.is_dir() {
-            filelist.extend(expand_dir(&source, target, object.mode, object.is_mod_dir)?);
+            let filters = Arc::new(FileFilters::new(&object.dir_filters));
+            any_mod_filter |= filters.mod_filter();
+            filelist.extend(expand_dir(
+                &source,
+                target,
+                object.mode,
+                filters,
+                Path::new(""),
+            )?);
         } else {
             log_info!("Sync source not found: {}", source.display());
         }
@@ -266,32 +285,133 @@ pub async fn file_mapping(
         hash_cache.remember(&item.meta.source, item.size, item.modified_ns, hash);
     }
 
-    // 3. Apply the mod filter (by content hash) and build the maps.
-    let mut mod_cache = load_mod_cache(paths);
-    let mut mod_cache_dirty = false;
+    // 3. Analyze all jars and decide which ones clients need. The whole sync
+    //    set participates so required libraries can be promoted by the
+    //    dependency tree, even when they live in another sync entry.
+    let mut analysis_cache = AnalysisCache::load(paths);
+    let mut candidate_for_item: Vec<Option<usize>> = vec![None; prepared.len()];
+    let mut mod_hashes = HashSet::new();
+    let mut outcomes = Vec::new();
+
+    if any_mod_filter {
+        let mut candidates = Vec::new();
+        for (item_index, item) in prepared.iter().enumerate() {
+            if !is_jar(&item.meta.source) {
+                continue;
+            }
+            let state = item.state.as_ref().expect("hashed in step 2");
+            let hash = state.hash.to_hex().to_string();
+            mod_hashes.insert(hash.clone());
+
+            let (relative, auto, explicit_preserve, explicit_ignore) =
+                match item.meta.filter.as_ref() {
+                    Some(filter) => {
+                        let preserve = filter.filters.preserve(&filter.relative);
+                        let ignore = filter.filters.ignore(&filter.relative);
+                        (
+                            filter.relative.clone(),
+                            filter.filters.mod_filter() && !preserve && !ignore,
+                            preserve,
+                            ignore,
+                        )
+                    }
+                    None => (
+                        item.meta
+                            .source
+                            .file_name()
+                            .map(PathBuf::from)
+                            .unwrap_or_default(),
+                        false,
+                        false,
+                        false,
+                    ),
+                };
+
+            candidate_for_item[item_index] = Some(candidates.len());
+            candidates.push(JarCandidate {
+                sync_index: 0,
+                path: item.meta.source.clone(),
+                relative,
+                hash,
+                auto,
+                explicit_preserve,
+                explicit_ignore,
+            });
+        }
+
+        let (result, cache) = tokio::task::spawn_blocking(move || {
+            let mut cache = analysis_cache;
+            let result =
+                mod_sync::decide_jars(&mut cache, &candidates).map_err(|error| error.to_string());
+            (result, cache)
+        })
+        .await
+        .map_err(|error| Error::Server(format!("mod analysis task failed: {error}")))?;
+        analysis_cache = cache;
+        outcomes = result.map_err(Error::Server)?;
+    }
+
+    let pending_review = outcomes
+        .iter()
+        .filter(|outcome| outcome.review.is_some())
+        .count();
+    if pending_review > 0 {
+        log_info!(
+            "{pending_review} mod(s) need review and stay out of the manifest until `syncraft publish` records a decision"
+        );
+    }
+
+    // 4. Apply each sync entry's `[sync.dir_filters]` rules
+    //    (preserve > ignore > automatic mod filter) and build the maps.
     let mut files = FileMap::new();
     let mut sources = HashSourceMap::new();
     let mut hashed_sources = HashSet::with_capacity(prepared.len());
 
-    for item in prepared {
+    for (item_index, item) in prepared.into_iter().enumerate() {
         let state = item.state.expect("all states are filled in step 2");
-        // Keep the hash-cache entry even when the mod filter excludes the file:
-        // the cache is about staleness, not about what is published.
+        // Keep the hash-cache entry even when a filter excludes the file: the
+        // cache is about staleness, not about what is published.
         hashed_sources.insert(item.meta.source.clone());
 
-        if item.meta.is_mod_dir {
-            let key = state.hash.to_hex().to_string();
-            match mod_cache.get(&key) {
-                Some(ModFileType::Ignore) => {
-                    log_debug!("Excluding server-only mod {}", item.meta.source.display());
-                    continue;
+        let keep = if let Some(filter) = item.meta.filter.as_ref() {
+            if filter.filters.preserve(&filter.relative) {
+                true
+            } else if filter.filters.ignore(&filter.relative) {
+                log_debug!(
+                    "Excluding ignored path {} ({})",
+                    filter.relative.display(),
+                    item.meta.source.display()
+                );
+                false
+            } else if let Some(candidate_index) = candidate_for_item[item_index] {
+                let outcome = &outcomes[candidate_index];
+                if outcome.dependency_forced {
+                    log_debug!(
+                        "Including dependency {} (required by a synced mod)",
+                        item.meta.source.display()
+                    );
                 }
-                Some(_) => {}
-                None => {
-                    mod_cache.insert(key, ModFileType::Unknown);
-                    mod_cache_dirty = true;
+                if !outcome.sync {
+                    log_debug!(
+                        "Excluding mod {} (recommendation: {}; {})",
+                        item.meta.source.display(),
+                        mod_sync::recommendation_label(outcome.recommendation),
+                        outcome
+                            .review
+                            .map(|reason| reason.label())
+                            .unwrap_or("auto")
+                    );
                 }
+                outcome.sync
+            } else {
+                true
             }
+        } else {
+            true
+        };
+
+        if !keep {
+            continue;
         }
 
         sources
@@ -307,7 +427,7 @@ pub async fn file_mapping(
         );
     }
 
-    // 4. Explicit "must not exist on the client" entries. These do not need a
+    // 5. Explicit "must not exist on the client" entries. These do not need a
     //    matching file on the server.
     for path in &config.forbid {
         if !is_safe_client_path(path) {
@@ -323,8 +443,9 @@ pub async fn file_mapping(
         );
     }
 
-    if mod_cache_dirty {
-        save_mod_cache(paths, &mod_cache)?;
+    if any_mod_filter {
+        analysis_cache.retain(&mod_hashes);
+        analysis_cache.save(paths)?;
     }
     hash_cache.retain_paths(&hashed_sources);
     hash_cache.save(paths)?;
@@ -332,71 +453,60 @@ pub async fn file_mapping(
     Ok((files, sources))
 }
 
-/// All `.jar` files inside configured mod directories.
-pub fn mod_jars(config: &Config, paths: &SyncraftPaths) -> Vec<PathBuf> {
-    fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            if file_type.is_symlink() {
-                continue;
-            }
-            if file_type.is_dir() {
-                collect(&path, out);
-            } else if path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
-            {
-                out.push(path);
-            }
-        }
-    }
-
-    let mut jars = Vec::new();
-    for object in config.sync.iter().filter(|object| object.is_mod_dir) {
-        let source = paths.resolve(&object.source);
-        if source.is_dir() {
-            collect(&source, &mut jars);
-        } else if source.is_file()
-            && source
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
-        {
-            jars.push(source);
-        }
-    }
-    jars.sort();
-    jars
-}
-
-/// Blocking blake3 hash, used by the publish flow.
-pub fn hash_file_blocking(path: &Path) -> Result<Hash, Error> {
-    use std::io::Read;
-
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buffer = [0u8; 128 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(hasher.finalize())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::{Config, SyncObject};
+    use mod_type::{
+        Confidence, EnvReport, Functionality, Install, Loadability, ModInfo, ModRole,
+        SideRelevance, SideStatus,
+    };
+
+    fn test_mod_info(
+        modid: &str,
+        role: ModRole,
+        load: Loadability,
+        functional: Functionality,
+        install: Install,
+        confidence: Confidence,
+    ) -> ModInfo {
+        let client = EnvReport {
+            load,
+            functional,
+            install,
+            confidence,
+            relevance: SideRelevance::Active,
+            selective: false,
+            evidence: Vec::new(),
+        };
+        let dedicated = EnvReport {
+            load: Loadability::Yes,
+            functional: Functionality::Full,
+            install: Install::Required,
+            confidence: Confidence::High,
+            relevance: SideRelevance::Active,
+            selective: false,
+            evidence: Vec::new(),
+        };
+        ModInfo {
+            source: format!("{modid}.jar"),
+            modid: Some(modid.to_string()),
+            modids: vec![modid.to_string()],
+            role,
+            loaders: Vec::new(),
+            pack: None,
+            class_count: 1,
+            dependencies: Vec::new(),
+            dependents: Vec::new(),
+            client_env: client.clone(),
+            logical_server: client.clone(),
+            dedicated_server: dedicated,
+            client: SideStatus::Required,
+            server: SideStatus::Required,
+            nested: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
 
     fn temp_root(name: &str) -> PathBuf {
         let root = std::env::temp_dir().join(name);
@@ -419,7 +529,7 @@ mod tests {
                 source: "server_files/ops.json".into(),
                 target: "ops.json".into(),
                 mode: SyncMode::Strict,
-                is_mod_dir: false,
+                dir_filters: Default::default(),
                 target_is_dir: None,
             }],
             ..Default::default()
@@ -454,18 +564,42 @@ mod tests {
         std::fs::write(&common, b"common").unwrap();
 
         let ignored_hash = blake3::hash(b"client-only").to_hex().to_string();
-        save_mod_cache(
-            &paths,
-            &HashMap::from([(ignored_hash.clone(), ModFileType::Ignore)]),
-        )
-        .unwrap();
+        let common_hash = blake3::hash(b"common").to_hex().to_string();
+        let mut analysis = AnalysisCache::default();
+        analysis.insert_for_test(
+            ignored_hash,
+            test_mod_info(
+                "client-only",
+                ModRole::Mod,
+                Loadability::No,
+                Functionality::None,
+                Install::Unsupported,
+                Confidence::High,
+            ),
+        );
+        analysis.insert_for_test(
+            common_hash,
+            test_mod_info(
+                "common",
+                ModRole::Mod,
+                Loadability::Yes,
+                Functionality::Full,
+                Install::Required,
+                Confidence::High,
+            ),
+        );
+        analysis.save(&paths).unwrap();
 
         let config = Config {
             sync: vec![SyncObject {
                 source: "mods".into(),
                 target: "mods".into(),
                 mode: SyncMode::Strict,
-                is_mod_dir: true,
+                dir_filters: crate::config::FiltersConfig {
+                    mod_filter: true,
+                    ignore: Vec::new(),
+                    preserve: Vec::new(),
+                },
                 target_is_dir: None,
             }],
             ..Default::default()
@@ -476,10 +610,247 @@ mod tests {
 
         assert!(!files.contains_key(Path::new("mods/client-only.jar")));
         assert!(files.contains_key(Path::new("mods/common.jar")));
+        // Analysis is cached by content, not by path.
+        assert!(paths.mod_type_cache().exists());
 
-        // The Ignore decision must be preserved, not rewritten to Unknown.
-        let cache = load_mod_cache(&paths);
-        assert_eq!(cache.get(&ignored_hash), Some(&ModFileType::Ignore));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn dependency_tree_keeps_required_libraries_only() {
+        use mod_type::{DependencyKind, DependencySide, ModDependency};
+
+        let root = temp_root("syncraft_test_mod_dependencies");
+        let paths = SyncraftPaths::new(root.clone());
+        paths.create_dirs().unwrap();
+        std::fs::create_dir_all(root.join("mods")).unwrap();
+
+        let app = root.join("mods/app.jar");
+        let library = root.join("mods/library.jar");
+        let unused = root.join("mods/unused.jar");
+        std::fs::write(&app, b"app").unwrap();
+        std::fs::write(&library, b"library").unwrap();
+        std::fs::write(&unused, b"unused").unwrap();
+
+        let app_hash = blake3::hash(b"app").to_hex().to_string();
+        let library_hash = blake3::hash(b"library").to_hex().to_string();
+        let unused_hash = blake3::hash(b"unused").to_hex().to_string();
+
+        let mut app_info = test_mod_info(
+            "app",
+            ModRole::Mod,
+            Loadability::Yes,
+            Functionality::Full,
+            Install::Required,
+            Confidence::High,
+        );
+        app_info.dependencies = vec![ModDependency {
+            modid: "library".into(),
+            kind: DependencyKind::Required,
+            side: DependencySide::Both,
+            version: None,
+            resolved: None,
+        }];
+
+        let mut analysis = AnalysisCache::default();
+        analysis.insert_for_test(app_hash, app_info);
+        analysis.insert_for_test(
+            library_hash,
+            test_mod_info(
+                "library",
+                ModRole::Library,
+                Loadability::Yes,
+                Functionality::None,
+                Install::Optional,
+                Confidence::Low,
+            ),
+        );
+        analysis.insert_for_test(
+            unused_hash,
+            test_mod_info(
+                "unused",
+                ModRole::Library,
+                Loadability::Yes,
+                Functionality::None,
+                Install::Optional,
+                Confidence::Low,
+            ),
+        );
+        analysis.save(&paths).unwrap();
+
+        let config = Config {
+            sync: vec![SyncObject {
+                source: "mods".into(),
+                target: "mods".into(),
+                mode: SyncMode::Strict,
+                dir_filters: crate::config::FiltersConfig {
+                    mod_filter: true,
+                    ignore: Vec::new(),
+                    preserve: Vec::new(),
+                },
+                target_is_dir: None,
+            }],
+            ..Default::default()
+        };
+
+        let mut cache = HashCache::default();
+        let (files, _) = file_mapping(&config, &paths, &mut cache).await.unwrap();
+
+        assert!(files.contains_key(Path::new("mods/app.jar")));
+        assert!(files.contains_key(Path::new("mods/library.jar")));
+        assert!(!files.contains_key(Path::new("mods/unused.jar")));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn preserve_overrides_ignore_and_duplicate_names_are_distinct() {
+        let root = temp_root("syncraft_test_filter_precedence");
+        let paths = SyncraftPaths::new(root.clone());
+        paths.create_dirs().unwrap();
+        std::fs::create_dir_all(root.join("mods/a")).unwrap();
+        std::fs::create_dir_all(root.join("mods/b")).unwrap();
+
+        std::fs::write(root.join("mods/a/duplicate.jar"), b"a").unwrap();
+        std::fs::write(root.join("mods/b/duplicate.jar"), b"b").unwrap();
+        std::fs::write(root.join("mods/server-only.jar"), b"server").unwrap();
+        std::fs::write(root.join("mods/keep.jar"), b"keep").unwrap();
+
+        let config = Config {
+            sync: vec![SyncObject {
+                source: "mods".into(),
+                target: "mods".into(),
+                mode: SyncMode::Strict,
+                dir_filters: crate::config::FiltersConfig {
+                    mod_filter: false,
+                    ignore: vec!["duplicate.jar".into(), "server-only.jar".into()],
+                    preserve: vec!["a/duplicate.jar".into(), "server-only.jar".into()],
+                },
+                target_is_dir: None,
+            }],
+            ..Default::default()
+        };
+
+        let mut cache = HashCache::default();
+        let (files, _) = file_mapping(&config, &paths, &mut cache).await.unwrap();
+
+        // A plain name matches every file with that name; a path selects one.
+        assert!(files.contains_key(Path::new("mods/a/duplicate.jar")));
+        assert!(!files.contains_key(Path::new("mods/b/duplicate.jar")));
+        // preserve wins over ignore.
+        assert!(files.contains_key(Path::new("mods/server-only.jar")));
+        // No rule: kept by default.
+        assert!(files.contains_key(Path::new("mods/keep.jar")));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn preserve_reincludes_one_file_from_an_ignored_directory() {
+        let root = temp_root("syncraft_test_filter_directory");
+        let paths = SyncraftPaths::new(root.clone());
+        paths.create_dirs().unwrap();
+        std::fs::create_dir_all(root.join("mods/server-only/nested")).unwrap();
+        std::fs::write(root.join("mods/server-only/drop.jar"), b"drop").unwrap();
+        std::fs::write(root.join("mods/server-only/keep.jar"), b"keep").unwrap();
+        std::fs::write(root.join("mods/server-only/nested/also-drop.jar"), b"drop").unwrap();
+
+        let config = Config {
+            sync: vec![SyncObject {
+                source: "mods".into(),
+                target: "mods".into(),
+                mode: SyncMode::Strict,
+                dir_filters: crate::config::FiltersConfig {
+                    mod_filter: false,
+                    ignore: vec!["server-only".into()],
+                    preserve: vec!["server-only/keep.jar".into()],
+                },
+                target_is_dir: None,
+            }],
+            ..Default::default()
+        };
+
+        let mut cache = HashCache::default();
+        let (files, _) = file_mapping(&config, &paths, &mut cache).await.unwrap();
+
+        assert!(!files.contains_key(Path::new("mods/server-only/drop.jar")));
+        assert!(!files.contains_key(Path::new("mods/server-only/nested/also-drop.jar")));
+        assert!(files.contains_key(Path::new("mods/server-only/keep.jar")));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn dir_filters_are_ignored_for_single_file_sources() {
+        let root = temp_root("syncraft_test_filter_file_source");
+        let paths = SyncraftPaths::new(root.clone());
+        paths.create_dirs().unwrap();
+        std::fs::create_dir_all(root.join("mods")).unwrap();
+        std::fs::write(root.join("mods/server-only.jar"), b"server").unwrap();
+
+        let config = Config {
+            sync: vec![SyncObject {
+                source: "mods/server-only.jar".into(),
+                target: "mods/server-only.jar".into(),
+                mode: SyncMode::Strict,
+                dir_filters: crate::config::FiltersConfig {
+                    mod_filter: true,
+                    ignore: vec!["server-only.jar".into()],
+                    preserve: Vec::new(),
+                },
+                target_is_dir: None,
+            }],
+            ..Default::default()
+        };
+
+        let mut cache = HashCache::default();
+        let (files, _) = file_mapping(&config, &paths, &mut cache).await.unwrap();
+
+        // `dir_filters` only apply to directory sources.
+        assert!(files.contains_key(Path::new("mods/server-only.jar")));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn filters_are_scoped_to_their_sync_entry() {
+        let root = temp_root("syncraft_test_filter_scope");
+        let paths = SyncraftPaths::new(root.clone());
+        paths.create_dirs().unwrap();
+        std::fs::create_dir_all(root.join("mods-a")).unwrap();
+        std::fs::create_dir_all(root.join("mods-b")).unwrap();
+        std::fs::write(root.join("mods-a/same.jar"), b"a").unwrap();
+        std::fs::write(root.join("mods-b/same.jar"), b"b").unwrap();
+
+        let config = Config {
+            sync: vec![
+                SyncObject {
+                    source: "mods-a".into(),
+                    target: "mods/a".into(),
+                    mode: SyncMode::Strict,
+                    dir_filters: crate::config::FiltersConfig {
+                        mod_filter: false,
+                        ignore: vec!["same.jar".into()],
+                        preserve: Vec::new(),
+                    },
+                    target_is_dir: None,
+                },
+                SyncObject {
+                    source: "mods-b".into(),
+                    target: "mods/b".into(),
+                    mode: SyncMode::Strict,
+                    dir_filters: Default::default(),
+                    target_is_dir: None,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut cache = HashCache::default();
+        let (files, _) = file_mapping(&config, &paths, &mut cache).await.unwrap();
+
+        assert!(!files.contains_key(Path::new("mods/a/same.jar")));
+        assert!(files.contains_key(Path::new("mods/b/same.jar")));
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -519,7 +890,7 @@ mod tests {
                 source: "files/a.txt".into(),
                 target: "a.txt".into(),
                 mode: SyncMode::Strict,
-                is_mod_dir: false,
+                dir_filters: Default::default(),
                 target_is_dir: None,
             }],
             ..Default::default()
